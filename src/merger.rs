@@ -161,10 +161,10 @@ impl PatchMerger {
             log::warn!("[{region}] patch ver {declared} != {} tier(s)", infos.len());
         }
 
-        if let Some(latest) = self.latest_tier(region) {
-            if latest > declared {
-                log::warn!("[{region}] tier {latest} beyond declared {declared}");
-            }
+        if let Some(latest) = self.latest_tier(region)
+            && latest > declared
+        {
+            log::warn!("[{region}] tier {latest} beyond declared {declared}");
         }
 
         if mani.clear_expired_files() {

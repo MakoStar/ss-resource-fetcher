@@ -69,10 +69,10 @@ impl ManiReader {
                         let key = key.trim();
                         let value = value.trim();
 
-                        if key == BIN_DIFF_PATCH_INFO {
-                            if let Some(info) = Self::parse_patch_info(value) {
-                                patch_infos.push(info);
-                            }
+                        if key == BIN_DIFF_PATCH_INFO
+                            && let Some(info) = Self::parse_patch_info(value)
+                        {
+                            patch_infos.push(info);
                         }
 
                         config_data.insert(key.to_string(), value.to_string());

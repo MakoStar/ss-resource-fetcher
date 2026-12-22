@@ -117,6 +117,7 @@ impl RegionTarget {
                 platform.clone(),
                 servers.clone(),
                 app.task.client.flags.op.overwrite_resource,
+                app.network.concurrency,
                 requester.clone(),
             ),
             mani_fetcher: ResourcesFetcher::new(
@@ -125,6 +126,7 @@ impl RegionTarget {
                 platform.clone(),
                 servers,
                 app.task.client.flags.op.overwrite_resource,
+                app.network.concurrency,
                 requester.clone(),
             ),
             metadata_dir,
@@ -458,14 +460,14 @@ impl RegionTarget {
                 continue;
             };
 
-            if let Some(third) = expected.get(&plan.file) {
-                if !third.eq_ignore_ascii_case(&hash) {
-                    log::debug!(
-                        "[{}] {} uncensor hash differs from mani hash",
-                        self.region,
-                        plan.file
-                    );
-                }
+            if let Some(third) = expected.get(&plan.file)
+                && !third.eq_ignore_ascii_case(&hash)
+            {
+                log::debug!(
+                    "[{}] {} uncensor hash differs from mani hash",
+                    self.region,
+                    plan.file
+                );
             }
 
             expected.insert(plan.file.clone(), hash.to_string());
@@ -757,10 +759,10 @@ impl RegionTarget {
         let mut entries = ResourceEntries::new();
 
         for plan in plans {
-            if let Some(base) = &plan.base {
-                if let Some(diff) = by_name.get(base.as_str()) {
-                    entries.insert(base.clone(), ResourceEntry::from(*diff));
-                }
+            if let Some(base) = &plan.base
+                && let Some(diff) = by_name.get(base.as_str())
+            {
+                entries.insert(base.clone(), ResourceEntry::from(*diff));
             }
 
             for step in &plan.steps {

@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use file_utils::FileHandler;
+use futures::stream::{FuturesOrdered, StreamExt};
 use indexmap::IndexMap;
 use network_manager::HttpFetcher;
+use tokio::sync::Semaphore;
 
 use crate::config::AppConfig;
 use crate::error::{AppError, Result};
@@ -46,6 +49,8 @@ pub struct ResourcesFetcher {
     servers: IndexMap<Region, String>,
     /// 是否覆盖已存在的文件
     overwrite: bool,
+    /// 资源下载并发数
+    concurrency: usize,
     /// 请求客户端
     requester: HttpFetcher,
 }
@@ -57,6 +62,7 @@ impl ResourcesFetcher {
         platform: impl Into<String>,
         servers: IndexMap<Region, String>,
         overwrite: bool,
+        concurrency: usize,
         requester: HttpFetcher,
     ) -> Self {
         Self {
@@ -65,6 +71,7 @@ impl ResourcesFetcher {
             platform: platform.into(),
             servers,
             overwrite,
+            concurrency: concurrency.max(1),
             requester,
         }
     }
@@ -76,6 +83,7 @@ impl ResourcesFetcher {
             app.global.default_platform.clone(),
             app.server_urls(),
             app.task.client.flags.op.overwrite_resource,
+            app.network.concurrency,
             HttpFetcher::new(&app.build_fetcher_config()),
         )
     }
@@ -99,20 +107,30 @@ impl ResourcesFetcher {
             logger::tier!("{} - {} file(s)", tier_label(tier), total);
         }
 
-        for (index, (resource_name, entry)) in group.iter().enumerate() {
-            let size = self
-                .fetch_and_save_one(
-                    region,
-                    server_url,
-                    resource_name,
-                    entry,
-                    DownloadProgress::new(index + 1, total),
-                )
-                .await?;
+        let semaphore = Arc::new(Semaphore::new(self.concurrency));
+        let mut pending: FuturesOrdered<_> = group
+            .iter()
+            .enumerate()
+            .map(|(index, (resource_name, entry))| {
+                let permit = Arc::clone(&semaphore);
+                async move {
+                    let _guard = permit.acquire().await;
+                    let size = self
+                        .fetch_and_save_one(region, server_url, resource_name, entry)
+                        .await?;
+                    Ok::<_, AppError>((index, *resource_name, size))
+                }
+            })
+            .collect();
 
+        while let Some(result) = pending.next().await {
+            let (index, resource_name, size) = result?;
+            let prefix = DownloadProgress::new(index + 1, total).prefix();
             if size == 0 {
+                logger::step!("[{region}] {prefix} cached: {resource_name}");
                 stats.cached += 1;
             } else {
+                logger::step!("[{region}] {prefix} fetch: {resource_name}");
                 stats.downloaded += 1;
                 stats.bytes += size as u64;
             }
@@ -127,17 +145,12 @@ impl ResourcesFetcher {
         server_url: &str,
         resource_name: &str,
         entry: &ResourceEntry,
-        progress: DownloadProgress,
     ) -> Result<usize> {
         let save_path = self.output_path(region, resource_name);
-        let prefix = progress.prefix();
 
         if !self.overwrite && self.is_cached(&save_path, &entry.hash) {
-            logger::step!("[{region}] {prefix} cached: {resource_name}");
             return Ok(0);
         }
-
-        logger::step!("[{region}] {prefix} fetch: {resource_name}");
 
         let url = self.build_url(
             server_url,
@@ -230,6 +243,7 @@ mod tests {
             platform.to_string(),
             servers,
             false,
+            8,
             HttpFetcher::with_defaults(),
         )
     }

@@ -230,6 +230,10 @@ impl AppConfig {
             anyhow::bail!("NETWORK.TIMEOUT_SECS must be greater than 0");
         }
 
+        if self.network.concurrency == 0 {
+            anyhow::bail!("NETWORK.CONCURRENCY must be greater than 0");
+        }
+
         if self.task.client.flags.op.use_resource_regex {
             for pattern in &self.task.client.registry.res_patterns {
                 regex::Regex::new(pattern)

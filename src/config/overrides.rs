@@ -125,12 +125,12 @@ fn find_key_path(table: &Table, key: &str) -> Option<Vec<String>> {
     }
 
     for (k, value) in table {
-        if let Value::Table(child) = value {
-            if let Some(mut sub) = find_key_path(child, key) {
-                let mut path = vec![k.to_string()];
-                path.append(&mut sub);
-                return Some(path);
-            }
+        if let Value::Table(child) = value
+            && let Some(mut sub) = find_key_path(child, key)
+        {
+            let mut path = vec![k.to_string()];
+            path.append(&mut sub);
+            return Some(path);
         }
     }
 
@@ -238,10 +238,10 @@ fn bracket_list(raw: &str) -> Option<Vec<Value>> {
 }
 
 fn parse_value(raw: &str) -> Value {
-    if let Ok(table) = toml::from_str::<Table>(&format!("value = {raw}")) {
-        if let Some(value) = table.get("value") {
-            return value.clone();
-        }
+    if let Ok(table) = toml::from_str::<Table>(&format!("value = {raw}"))
+        && let Some(value) = table.get("value")
+    {
+        return value.clone();
     }
 
     Value::String(raw.to_string())

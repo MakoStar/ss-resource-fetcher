@@ -28,6 +28,10 @@ pub struct NetworkConfig {
     #[serde(rename = "POOL_MAX_IDLE")]
     pub pool_max_idle: usize,
 
+    /// 资源下载并发数
+    #[serde(rename = "CONCURRENCY")]
+    pub concurrency: usize,
+
     /// 最小重试延迟（毫秒）
     #[serde(rename = "MIN_RETRY_DELAY_MS")]
     pub min_retry_delay_ms: u64,
@@ -56,6 +60,7 @@ impl Default for NetworkConfig {
             total_retries: 2,
             backoff_base_ms: 1000,
             pool_max_idle: 50,
+            concurrency: 8,
             min_retry_delay_ms: 500,
             max_retry_delay_secs: 30,
             headers,
@@ -81,6 +86,7 @@ impl NetworkConfig {
             )
             .verify_tls(self.verify_tls)
             .pool_max_idle(self.pool_max_idle)
+            .concurrency(self.concurrency)
             .headers(headers)
             .build()
     }

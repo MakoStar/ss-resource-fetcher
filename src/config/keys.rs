@@ -195,10 +195,10 @@ fn section_of(path: &str) -> String {
     let mut parts = path.split('.');
     let head = parts.next().unwrap_or(path).to_string();
 
-    if head == SPLIT_SECTION {
-        if let Some(second) = parts.next() {
-            return format!("{head}.{second}");
-        }
+    if head == SPLIT_SECTION
+        && let Some(second) = parts.next()
+    {
+        return format!("{head}.{second}");
     }
 
     head

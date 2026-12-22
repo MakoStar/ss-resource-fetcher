@@ -14,6 +14,7 @@ keys.txt
 # local scratch
 /scratch
 /ss_tmp
+tests/.cache/
 
 # editors
 /.vscode

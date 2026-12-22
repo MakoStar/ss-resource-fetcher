@@ -113,11 +113,11 @@ impl LauncherFetcher {
         }
 
         if servers.is_empty() {
-            if let LauncherSource::Region(region) = source {
-                if let Some(server) = self.settings.server(region.as_str()) {
-                    servers.insert(region.clone(), server);
-                    return Ok(servers);
-                }
+            if let LauncherSource::Region(region) = source
+                && let Some(server) = self.settings.server(region.as_str())
+            {
+                servers.insert(region.clone(), server);
+                return Ok(servers);
             }
 
             match source {

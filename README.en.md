@@ -1,6 +1,7 @@
 # ss-resource-fetcher
 
 [![CI](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/ci.yml/badge.svg)](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/ci.yml)
+
 English | [简体中文](README.md)
 
 A multi-region resource fetcher for StellaSora. Pipeline: fetch manifest → AES-128-CBC decrypt → protobuf decode → extract patch manifest → download → bsdiff merge. Covers CN / EN / JP / KR / TW.

@@ -1,8 +1,8 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, RwLock};
+use std::thread;
 
 use anyhow::Context;
 use file_utils::FileHandler;
@@ -38,16 +38,18 @@ pub struct PatchMerger {
     manifest_extension: String,
     /// 是否启用正则过滤
     use_resource_regex: bool,
+    /// 补丁合并并发数
+    concurrency: usize,
     /// 资源注册表
     registry: ClientRegistryConfig,
     /// 补丁清单缓存
-    manifest_cache: RefCell<HashMap<Region, Rc<ResourceEntries>>>,
+    manifest_cache: RwLock<HashMap<Region, Arc<ResourceEntries>>>,
     /// 清单文件缓存
-    mani_cache: RefCell<HashMap<PathBuf, Rc<ManiReader>>>,
+    mani_cache: RwLock<HashMap<PathBuf, Arc<ManiReader>>>,
     /// 区域合并计划缓存
-    plans_cache: RefCell<HashMap<Region, Rc<RegionPlans>>>,
+    plans_cache: RwLock<HashMap<Region, Arc<RegionPlans>>>,
     /// 本运行各资源已应用到的补丁步
-    progress: RefCell<HashMap<(Region, String), usize>>,
+    progress: RwLock<HashMap<(Region, String), usize>>,
     /// 解码后的完整清单文件名 用来查补丁条目的版本与附加路径
     decoded_manifest_filename: String,
     /// 各区域服务器地址
@@ -57,14 +59,30 @@ pub struct PatchMerger {
     /// 请求客户端
     requester: HttpFetcher,
     /// 解码清单缓存
-    decoded_cache: RefCell<HashMap<Region, Rc<ResourceEntries>>>,
+    decoded_cache: RwLock<HashMap<Region, Arc<ResourceEntries>>>,
     /// 按版本取回的远程清单缓存
-    remote_cache: RefCell<HashMap<(Region, u64, String), Rc<ManiReader>>>,
+    remote_cache: RwLock<HashMap<(Region, u64, String), Arc<ManiReader>>>,
 }
 
 struct RegionPlans {
     targets: Vec<String>,
     plans: HashMap<String, Vec<String>>,
+}
+
+enum Job<'a> {
+    Copy(&'a str),
+    Steps {
+        file: &'a str,
+        plan: &'a [String],
+        first: usize,
+        last: usize,
+    },
+}
+
+enum JobOutcome {
+    Cached(String),
+    Copied(String),
+    Merged(String),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -103,17 +121,18 @@ impl PatchMerger {
             update_manifest_patch_tag: app.updatetag.m_suffix.clone(),
             manifest_extension: app.extension.mani.clone(),
             use_resource_regex: app.task.client.flags.op.use_resource_regex,
+            concurrency: app.network.concurrency,
             registry: app.task.client.registry.clone(),
-            manifest_cache: RefCell::new(HashMap::new()),
-            mani_cache: RefCell::new(HashMap::new()),
-            plans_cache: RefCell::new(HashMap::new()),
-            progress: RefCell::new(HashMap::new()),
+            manifest_cache: RwLock::new(HashMap::new()),
+            mani_cache: RwLock::new(HashMap::new()),
+            plans_cache: RwLock::new(HashMap::new()),
+            progress: RwLock::new(HashMap::new()),
             decoded_manifest_filename: app.task.client.filename.decoded_manifest.clone(),
             servers: app.server_urls(),
             resource_route: app.task.client.route.resource.clone(),
             requester: HttpFetcher::new(&app.build_fetcher_config()),
-            decoded_cache: RefCell::new(HashMap::new()),
-            remote_cache: RefCell::new(HashMap::new()),
+            decoded_cache: RwLock::new(HashMap::new()),
+            remote_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -192,17 +211,6 @@ impl PatchMerger {
 
     pub fn apply_tier(&self, region: &Region, tier: u64) -> Result<MergeStats> {
         let plans = self.load_plans(region)?;
-
-        enum Job<'a> {
-            Copy(&'a str),
-            Steps {
-                file: &'a str,
-                plan: &'a [String],
-                first: usize,
-                last: usize,
-            },
-        }
-
         let mut jobs = Vec::new();
 
         for file_name in &plans.targets {
@@ -239,56 +247,76 @@ impl PatchMerger {
 
         logger::tier!("merge {} - {} job(s)", tier_label(tier), jobs.len());
         let mut stats = MergeStats::default();
+        let chunk_size = self.concurrency.max(1);
 
-        for job in jobs {
-            match job {
-                Job::Copy(file) => {
-                    if self.copy_original_file(region, file)? {
+        for chunk in jobs.chunks(chunk_size) {
+            let outcomes = thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|job| scope.spawn(|| self.process_job(region, job)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+
+            for outcome in outcomes {
+                let outcome = outcome?;
+                match outcome {
+                    JobOutcome::Copied(file) => {
                         logger::step!("[{region}] copy: {file}");
                         stats.copied += 1;
-                    } else {
+                    }
+                    JobOutcome::Merged(file) => {
+                        logger::step!("[{region}] merge: {file}");
+                        stats.merged += 1;
+                    }
+                    JobOutcome::Cached(file) => {
                         logger::step!("[{region}] cached: {file}");
                         stats.cached += 1;
                     }
-                }
-                Job::Steps {
-                    file,
-                    plan,
-                    first,
-                    last,
-                } => {
-                    let final_step = plan.len() - 1;
-                    let applied = self.applied_step(region, file);
-
-                    if applied == Some(final_step) {
-                        logger::step!("[{region}] cached: {file}");
-                        stats.cached += 1;
-                        continue;
-                    }
-
-                    let output_path = self.unpacked_path(region, file);
-                    if applied.is_none()
-                        && self.verify_cached_output(
-                            region,
-                            file,
-                            &plan[final_step],
-                            &output_path,
-                        )?
-                    {
-                        self.set_applied_step(region, file, final_step);
-                        logger::step!("[{region}] cached: {file}");
-                        stats.cached += 1;
-                        continue;
-                    }
-
-                    logger::step!("[{region}] merge: {file}");
-                    self.run_steps(region, file, plan, first, last)?;
-                    stats.merged += 1;
                 }
             }
         }
 
         Ok(stats)
+    }
+
+    fn process_job(&self, region: &Region, job: &Job<'_>) -> Result<JobOutcome> {
+        match job {
+            Job::Copy(file) => {
+                if self.copy_original_file(region, file)? {
+                    Ok(JobOutcome::Copied((*file).to_string()))
+                } else {
+                    Ok(JobOutcome::Cached((*file).to_string()))
+                }
+            }
+            Job::Steps {
+                file,
+                plan,
+                first,
+                last,
+            } => {
+                let final_step = plan.len() - 1;
+                let applied = self.applied_step(region, file);
+
+                if applied == Some(final_step) {
+                    return Ok(JobOutcome::Cached((*file).to_string()));
+                }
+
+                let output_path = self.unpacked_path(region, file);
+                if applied.is_none()
+                    && self.verify_cached_output(region, file, &plan[final_step], &output_path)?
+                {
+                    self.set_applied_step(region, file, final_step);
+                    return Ok(JobOutcome::Cached((*file).to_string()));
+                }
+
+                self.run_steps(region, file, plan, *first, *last)?;
+                Ok(JobOutcome::Merged((*file).to_string()))
+            }
+        }
     }
 
     fn run_steps(
@@ -363,14 +391,16 @@ impl PatchMerger {
 
     fn applied_step(&self, region: &Region, file_name: &str) -> Option<usize> {
         self.progress
-            .borrow()
+            .read()
+            .unwrap()
             .get(&(region.clone(), file_name.to_string()))
             .copied()
     }
 
     fn set_applied_step(&self, region: &Region, file_name: &str, step: usize) {
         self.progress
-            .borrow_mut()
+            .write()
+            .unwrap()
             .insert((region.clone(), file_name.to_string()), step);
     }
 
@@ -400,9 +430,9 @@ impl PatchMerger {
         Ok(targets)
     }
 
-    fn load_plans(&self, region: &Region) -> Result<Rc<RegionPlans>> {
-        if let Some(cached) = self.plans_cache.borrow().get(region) {
-            return Ok(Rc::clone(cached));
+    fn load_plans(&self, region: &Region) -> Result<Arc<RegionPlans>> {
+        if let Some(cached) = self.plans_cache.read().unwrap().get(region) {
+            return Ok(Arc::clone(cached));
         }
 
         let targets = self.unpack_targets(region)?;
@@ -412,10 +442,11 @@ impl PatchMerger {
             plans.insert(file_name.clone(), self.merge_plan(region, file_name)?);
         }
 
-        let plans = Rc::new(RegionPlans { targets, plans });
+        let plans = Arc::new(RegionPlans { targets, plans });
         self.plans_cache
-            .borrow_mut()
-            .insert(region.clone(), Rc::clone(&plans));
+            .write()
+            .unwrap()
+            .insert(region.clone(), Arc::clone(&plans));
 
         Ok(plans)
     }
@@ -622,9 +653,9 @@ impl PatchMerger {
             .map(|hash| hash.to_string()))
     }
 
-    fn load_decoded_manifest(&self, region: &Region) -> Result<Rc<ResourceEntries>> {
-        if let Some(cached) = self.decoded_cache.borrow().get(region) {
-            return Ok(Rc::clone(cached));
+    fn load_decoded_manifest(&self, region: &Region) -> Result<Arc<ResourceEntries>> {
+        if let Some(cached) = self.decoded_cache.read().unwrap().get(region) {
+            return Ok(Arc::clone(cached));
         }
 
         let path = self
@@ -633,11 +664,12 @@ impl PatchMerger {
             .join(&self.decoded_manifest_filename);
         let entries = FileHandler::read_json::<ResourceEntries>(&path)
             .with_context(|| format!("Failed to read decoded manifest: {}", path.display()))?;
-        let entries = Rc::new(entries);
+        let entries = Arc::new(entries);
 
         self.decoded_cache
-            .borrow_mut()
-            .insert(region.clone(), Rc::clone(&entries));
+            .write()
+            .unwrap()
+            .insert(region.clone(), Arc::clone(&entries));
 
         Ok(entries)
     }
@@ -649,14 +681,14 @@ impl PatchMerger {
         version: u64,
         additional_path: &str,
         mani_name: &str,
-    ) -> Result<Rc<ManiReader>> {
+    ) -> Result<Arc<ManiReader>> {
         let key = (
             region.clone(),
             version,
             format!("{additional_path}/{mani_name}"),
         );
-        if let Some(cached) = self.remote_cache.borrow().get(&key) {
-            return Ok(Rc::clone(cached));
+        if let Some(cached) = self.remote_cache.read().unwrap().get(&key) {
+            return Ok(Arc::clone(cached));
         }
 
         let path = self
@@ -677,10 +709,11 @@ impl PatchMerger {
             FileHandler::write_bytes(&bytes, &path)?;
         }
 
-        let reader = Rc::new(ManiReader::new(&path, Some(region))?);
+        let reader = Arc::new(ManiReader::new(&path, Some(region))?);
         self.remote_cache
-            .borrow_mut()
-            .insert(key, Rc::clone(&reader));
+            .write()
+            .unwrap()
+            .insert(key, Arc::clone(&reader));
 
         Ok(reader)
     }
@@ -795,33 +828,35 @@ impl PatchMerger {
             .join(filename)
     }
 
-    fn load_patch_manifest(&self, region: &Region) -> Result<Rc<ResourceEntries>> {
-        if let Some(cached) = self.manifest_cache.borrow().get(region) {
-            return Ok(Rc::clone(cached));
+    fn load_patch_manifest(&self, region: &Region) -> Result<Arc<ResourceEntries>> {
+        if let Some(cached) = self.manifest_cache.read().unwrap().get(region) {
+            return Ok(Arc::clone(cached));
         }
 
         let path = self.patch_manifest_path(region);
         let entries = FileHandler::read_json::<ResourceEntries>(&path)
             .with_context(|| format!("Failed to read patch manifest: {}", path.display()))?;
 
-        let cached = Rc::new(entries);
+        let cached = Arc::new(entries);
         self.manifest_cache
-            .borrow_mut()
-            .insert(region.clone(), Rc::clone(&cached));
+            .write()
+            .unwrap()
+            .insert(region.clone(), Arc::clone(&cached));
 
         Ok(cached)
     }
 
-    fn load_mani(&self, region: &Region, mani_path: &Path) -> Result<Rc<ManiReader>> {
-        if let Some(cached) = self.mani_cache.borrow().get(mani_path) {
-            return Ok(Rc::clone(cached));
+    fn load_mani(&self, region: &Region, mani_path: &Path) -> Result<Arc<ManiReader>> {
+        if let Some(cached) = self.mani_cache.read().unwrap().get(mani_path) {
+            return Ok(Arc::clone(cached));
         }
 
         let reader = ManiReader::new(mani_path, Some(region))?;
-        let cached = Rc::new(reader);
+        let cached = Arc::new(reader);
         self.mani_cache
-            .borrow_mut()
-            .insert(mani_path.to_path_buf(), Rc::clone(&cached));
+            .write()
+            .unwrap()
+            .insert(mani_path.to_path_buf(), Arc::clone(&cached));
 
         Ok(cached)
     }

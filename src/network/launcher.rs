@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use file_utils::FileHandler;
+use futures::stream::{FuturesOrdered, StreamExt};
 use indexmap::IndexMap;
 use md5::{Digest, Md5};
 use network_manager::{HttpFetcher, HttpMethod, RequestSpec};
@@ -10,6 +12,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use tokio::sync::Semaphore;
 
 use crate::config::{AppConfig, LauncherServerConfig, LauncherTaskConfig, compile_patterns};
 use crate::error::{AppError, Result};
@@ -36,8 +39,24 @@ pub struct LauncherFetcher {
     keep_path: bool,
     /// 是否下载清单里的全部资源
     all_files: bool,
+    /// 资源下载并发数
+    concurrency: usize,
     /// 请求客户端
     requester: HttpFetcher,
+}
+
+enum DownloadOutcome {
+    Cached {
+        name: String,
+    },
+    Downloaded {
+        name: String,
+        kb: f64,
+        mismatch: bool,
+    },
+    Failed {
+        name: String,
+    },
 }
 
 impl LauncherFetcher {
@@ -50,6 +69,12 @@ impl LauncherFetcher {
             app.task.launcher.patterns()?.to_vec(),
             HttpFetcher::new(&app.build_fetcher_config()),
         )
+        .map(|fetcher| fetcher.with_concurrency(app.network.concurrency))
+    }
+
+    pub fn with_concurrency(mut self, n: usize) -> Self {
+        self.concurrency = n.max(1);
+        self
     }
 
     pub fn new(
@@ -75,6 +100,7 @@ impl LauncherFetcher {
             files: Vec::new(),
             keep_path: false,
             all_files: false,
+            concurrency: 8,
             requester,
         })
     }
@@ -216,25 +242,42 @@ impl LauncherFetcher {
         let total = wanted.len();
         log::info!("[{region}] matched {total} launcher resources");
 
-        let mut failed = 0;
-        for (index, resource) in wanted.iter().enumerate() {
-            let progress = DownloadProgress::new(index + 1, total);
-            if self
-                .download_one(region, server, resource, progress)
-                .await
-                .is_err()
-            {
-                failed += 1;
-                log::warn!(
-                    "[{region}] {} {} failed, skipped",
-                    progress.prefix(),
-                    resource.name
-                );
-            }
+        let semaphore = Arc::new(Semaphore::new(self.concurrency));
+        let mut pending: FuturesOrdered<_> = wanted
+            .iter()
+            .enumerate()
+            .map(|(index, resource)| {
+                let permit = Arc::clone(&semaphore);
+                async move {
+                    let _guard = permit.acquire().await;
+                    self.download_one(region, server, resource, index).await
+                }
+            })
+            .collect();
 
+        let mut failed = 0;
+        let mut index = 0;
+        while let Some(outcome) = pending.next().await {
+            let prefix = DownloadProgress::new(index + 1, total).prefix();
+            match outcome {
+                DownloadOutcome::Cached { name } => {
+                    logger::step!("[{region}] {prefix} cached: {name}");
+                }
+                DownloadOutcome::Downloaded { name, kb, mismatch } => {
+                    log::info!("[{region}] {prefix} {name} - {kb:.2}KB");
+                    if mismatch {
+                        log::warn!("[{region}] {prefix} {name} size mismatch");
+                    }
+                }
+                DownloadOutcome::Failed { name } => {
+                    failed += 1;
+                    log::warn!("[{region}] {prefix} {name} failed, skipped");
+                }
+            }
             if index + 1 < total {
                 log::debug!("{SEPARATOR}");
             }
+            index += 1;
         }
 
         if failed > 0 {
@@ -320,72 +363,50 @@ impl LauncherFetcher {
         region: &Region,
         server: &LauncherServerConfig,
         resource: &LauncherResource,
-        progress: DownloadProgress,
-    ) -> Result<()> {
-        let prefix = progress.prefix();
+        _index: usize,
+    ) -> DownloadOutcome {
         let save_path = self.output_path(region, resource);
 
-        if self.is_cached(region, &save_path, resource, &prefix) {
-            return Ok(());
+        if self.is_cached(&save_path, resource) {
+            return DownloadOutcome::Cached {
+                name: resource.name.clone(),
+            };
         }
 
-        let bytes = self.get_bytes(&resource.url, server).await?;
-        FileHandler::write_bytes(&bytes, &save_path)?;
-
-        log::info!(
-            "[{region}] {} {} - {:.2}KB",
-            prefix,
-            resource.name,
-            bytes.len() as f64 / 1024.0
-        );
-
-        if let Some(expected) = resource.size
-            && bytes.len() as u64 != expected
-        {
-            log::warn!(
-                "[{region}] {} {} size mismatch: got {} expected {expected}",
-                prefix,
-                resource.name,
-                bytes.len()
-            );
+        let bytes = match self.get_bytes(&resource.url, server).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return DownloadOutcome::Failed {
+                    name: resource.name.clone(),
+                };
+            }
+        };
+        if FileHandler::write_bytes(&bytes, &save_path).is_err() {
+            return DownloadOutcome::Failed {
+                name: resource.name.clone(),
+            };
         }
 
-        Ok(())
+        let mismatch = resource
+            .size
+            .is_some_and(|expected| bytes.len() as u64 != expected);
+        DownloadOutcome::Downloaded {
+            name: resource.name.clone(),
+            kb: bytes.len() as f64 / 1024.0,
+            mismatch,
+        }
     }
 
-    fn is_cached(
-        &self,
-        region: &Region,
-        save_path: &Path,
-        resource: &LauncherResource,
-        prefix: &str,
-    ) -> bool {
+    fn is_cached(&self, save_path: &Path, resource: &LauncherResource) -> bool {
         if self.overwrite {
             return false;
         }
-
         if !save_path.is_file() {
-            logger::step!(
-                "[{region}] {prefix} {} not found locally, will download",
-                resource.name
-            );
             return false;
         }
-
-        let same_size = match resource.size {
+        match resource.size {
             Some(expected) => FileHandler::file_size(save_path) == Some(expected),
             None => true,
-        };
-
-        if same_size {
-            logger::step!("[{region}] {prefix} cached: {}", resource.name);
-            true
-        } else {
-            log::warn!(
-                "[{region}] {prefix} {} size mismatch, will re-download",
-                resource.name
-            );
-            false
         }
     }
 

@@ -573,7 +573,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "file-utils"
 version = "0.1.0"
-source = "git+https://github.com/MakoStar/rust-pkg#c9193d037f727624f3c7ee138ef87cd705909814"
+source = "git+https://github.com/MakoStar/rust-pkg#2432252f1befd9f795fe30baa34f1f8fb5e1ff4c"
 dependencies = [
  "anyhow",
  "hex",
@@ -1260,7 +1260,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 [[package]]
 name = "logger"
 version = "0.1.0"
-source = "git+https://github.com/MakoStar/rust-pkg#c9193d037f727624f3c7ee138ef87cd705909814"
+source = "git+https://github.com/MakoStar/rust-pkg#2432252f1befd9f795fe30baa34f1f8fb5e1ff4c"
 dependencies = [
  "chrono",
  "env_logger",
@@ -1431,7 +1431,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "network-manager"
 version = "0.1.0"
-source = "git+https://github.com/MakoStar/rust-pkg#c9193d037f727624f3c7ee138ef87cd705909814"
+source = "git+https://github.com/MakoStar/rust-pkg#2432252f1befd9f795fe30baa34f1f8fb5e1ff4c"
 dependencies = [
  "bytes",
  "log",

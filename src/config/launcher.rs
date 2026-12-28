@@ -225,7 +225,7 @@ impl Default for LauncherRouteConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherFileNameConfig {
-    /// launcher 清单文件名
+    /// 启动器清单文件名
     #[serde(rename = "MANIFEST")]
     pub manifest: String,
 }

@@ -1,4 +1,4 @@
-//! `model::progress` 的集成测试（原 `src/model/progress.rs` 内单测迁移）
+//! progress模块集成测试
 
 use ss_resource_fetcher::model::{DownloadProgress, SEPARATOR};
 

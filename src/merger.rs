@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use anyhow::Context;
@@ -50,7 +50,7 @@ pub struct PatchMerger {
     plans_cache: RwLock<HashMap<Region, Arc<RegionPlans>>>,
     /// 本运行各资源已应用到的补丁步
     progress: RwLock<HashMap<(Region, String), usize>>,
-    /// 解码后的完整清单文件名 用来查补丁条目的版本与附加路径
+    /// 解码清单文件名
     decoded_manifest_filename: String,
     /// 各区域服务器地址
     servers: IndexMap<Region, String>,
@@ -62,6 +62,10 @@ pub struct PatchMerger {
     decoded_cache: RwLock<HashMap<Region, Arc<ResourceEntries>>>,
     /// 按版本取回的远程清单缓存
     remote_cache: RwLock<HashMap<(Region, u64, String), Arc<ManiReader>>>,
+    /// 远程清单下载锁
+    remote_lock: Mutex<()>,
+    /// 创建时的异步运行时句柄
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 struct RegionPlans {
@@ -74,15 +78,91 @@ enum Job<'a> {
     Steps {
         file: &'a str,
         plan: &'a [String],
-        first: usize,
         last: usize,
     },
 }
 
 enum JobOutcome {
-    Cached(String),
-    Copied(String),
-    Merged(String),
+    Cached,
+    Copied,
+    Merged,
+}
+
+/// 日志级别
+#[derive(Debug, Clone, Copy)]
+enum LogLevel {
+    Debug,
+    Info,
+    Step,
+    Warn,
+    Error,
+}
+
+/// 单个任务的日志缓冲
+struct JobLog {
+    entries: Vec<(LogLevel, String)>,
+}
+
+impl JobLog {
+    /// 创建空日志缓冲
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// 记录日志条目
+    fn record(&mut self, level: LogLevel, message: String) {
+        self.entries.push((level, message));
+    }
+
+    /// 记录 debug 日志
+    fn debug(&mut self, args: std::fmt::Arguments<'_>) {
+        if log::log_enabled!(log::Level::Debug) {
+            self.record(LogLevel::Debug, args.to_string());
+        }
+    }
+
+    /// 记录 info 日志
+    fn info(&mut self, args: std::fmt::Arguments<'_>) {
+        if log::log_enabled!(log::Level::Info) {
+            self.record(LogLevel::Info, args.to_string());
+        }
+    }
+
+    /// 记录步骤日志
+    fn step(&mut self, args: std::fmt::Arguments<'_>) {
+        if log::log_enabled!(log::Level::Info) {
+            self.record(LogLevel::Step, args.to_string());
+        }
+    }
+
+    /// 记录 warn 日志
+    fn warn(&mut self, args: std::fmt::Arguments<'_>) {
+        if log::log_enabled!(log::Level::Warn) {
+            self.record(LogLevel::Warn, args.to_string());
+        }
+    }
+
+    /// 记录 error 日志
+    fn error(&mut self, args: std::fmt::Arguments<'_>) {
+        if log::log_enabled!(log::Level::Error) {
+            self.record(LogLevel::Error, args.to_string());
+        }
+    }
+
+    /// 按顺序输出日志
+    fn flush(&self) {
+        for (level, message) in &self.entries {
+            match level {
+                LogLevel::Debug => log::debug!("{message}"),
+                LogLevel::Info => log::info!("{message}"),
+                LogLevel::Step => logger::step!("{message}"),
+                LogLevel::Warn => log::warn!("{message}"),
+                LogLevel::Error => log::error!("{message}"),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -96,10 +176,12 @@ pub struct MergeStats {
 }
 
 impl MergeStats {
+    /// 任务总数
     pub fn total(&self) -> usize {
         self.merged + self.copied + self.cached
     }
 
+    /// 累加统计
     pub fn add(&mut self, other: &Self) {
         self.merged += other.merged;
         self.copied += other.copied;
@@ -108,6 +190,7 @@ impl MergeStats {
 }
 
 impl PatchMerger {
+    /// 从配置创建合并器
     pub fn from_app_config(app: &AppConfig) -> Self {
         Self {
             unpack_filenames: app.task.client.registry.unpack_files.clone(),
@@ -121,7 +204,7 @@ impl PatchMerger {
             update_manifest_patch_tag: app.updatetag.m_suffix.clone(),
             manifest_extension: app.extension.mani.clone(),
             use_resource_regex: app.task.client.flags.op.use_resource_regex,
-            concurrency: app.network.concurrency,
+            concurrency: app.network.merge_threads(),
             registry: app.task.client.registry.clone(),
             manifest_cache: RwLock::new(HashMap::new()),
             mani_cache: RwLock::new(HashMap::new()),
@@ -133,9 +216,12 @@ impl PatchMerger {
             requester: HttpFetcher::new(&app.build_fetcher_config()),
             decoded_cache: RwLock::new(HashMap::new()),
             remote_cache: RwLock::new(HashMap::new()),
+            remote_lock: Mutex::new(()),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
+    /// 输出补丁层级信息
     pub fn report_tiers(&self, region: &Region) -> Result<()> {
         let path = self.root_mani_path(region);
         if !path.exists() {
@@ -193,6 +279,7 @@ impl PatchMerger {
         Ok(())
     }
 
+    /// 最新补丁层级
     fn latest_tier(&self, region: &Region) -> Option<u64> {
         let entries = self.load_patch_manifest(region).ok()?;
 
@@ -202,6 +289,7 @@ impl PatchMerger {
             .max()
     }
 
+    /// 根清单文件路径
     fn root_mani_path(&self, region: &Region) -> PathBuf {
         self.patch_source_dir
             .join(region.as_str())
@@ -209,6 +297,7 @@ impl PatchMerger {
             .join(&self.root_mani_filename)
     }
 
+    /// 执行指定层级的合并任务
     pub fn apply_tier(&self, region: &Region, tier: u64) -> Result<MergeStats> {
         let plans = self.load_plans(region)?;
         let mut jobs = Vec::new();
@@ -224,19 +313,20 @@ impl PatchMerger {
             }
 
             let in_tier = |name: &str| self.registry.patch_sequence(name) == tier;
-            let Some(first) = plan.iter().position(|name| in_tier(name)) else {
+            let Some(last) = plan.iter().rposition(|name| in_tier(name)) else {
                 continue;
             };
-            let last = plan.iter().rposition(|name| in_tier(name)).unwrap_or(first);
 
-            if self.applied_step(region, file_name) == Some(plan.len() - 1) {
+            if self
+                .applied_step(region, file_name)
+                .is_some_and(|step| step >= last)
+            {
                 continue;
             }
 
             jobs.push(Job::Steps {
                 file: file_name,
                 plan,
-                first,
                 last,
             });
         }
@@ -250,10 +340,16 @@ impl PatchMerger {
         let chunk_size = self.concurrency.max(1);
 
         for chunk in jobs.chunks(chunk_size) {
-            let outcomes = thread::scope(|scope| {
+            let results = thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
-                    .map(|job| scope.spawn(|| self.process_job(region, job)))
+                    .map(|job| {
+                        scope.spawn(|| {
+                            let mut log = JobLog::new();
+                            let outcome = self.process_job(region, job, &mut log);
+                            (outcome, log)
+                        })
+                    })
                     .collect();
                 handles
                     .into_iter()
@@ -261,21 +357,13 @@ impl PatchMerger {
                     .collect::<Vec<_>>()
             });
 
-            for outcome in outcomes {
+            for (outcome, log) in results {
+                log.flush();
                 let outcome = outcome?;
                 match outcome {
-                    JobOutcome::Copied(file) => {
-                        logger::step!("[{region}] copy: {file}");
-                        stats.copied += 1;
-                    }
-                    JobOutcome::Merged(file) => {
-                        logger::step!("[{region}] merge: {file}");
-                        stats.merged += 1;
-                    }
-                    JobOutcome::Cached(file) => {
-                        logger::step!("[{region}] cached: {file}");
-                        stats.cached += 1;
-                    }
+                    JobOutcome::Copied => stats.copied += 1,
+                    JobOutcome::Merged => stats.merged += 1,
+                    JobOutcome::Cached => stats.cached += 1,
                 }
             }
         }
@@ -283,70 +371,99 @@ impl PatchMerger {
         Ok(stats)
     }
 
-    fn process_job(&self, region: &Region, job: &Job<'_>) -> Result<JobOutcome> {
+    /// 处理单个合并任务
+    fn process_job(&self, region: &Region, job: &Job<'_>, log: &mut JobLog) -> Result<JobOutcome> {
         match job {
             Job::Copy(file) => {
-                if self.copy_original_file(region, file)? {
-                    Ok(JobOutcome::Copied((*file).to_string()))
+                if self.copy_original_file(region, file, log)? {
+                    Ok(JobOutcome::Copied)
                 } else {
-                    Ok(JobOutcome::Cached((*file).to_string()))
+                    Ok(JobOutcome::Cached)
                 }
             }
-            Job::Steps {
-                file,
-                plan,
-                first,
-                last,
-            } => {
+            Job::Steps { file, plan, last } => {
                 let final_step = plan.len() - 1;
+                let output_path = self.unpacked_path(region, file);
                 let applied = self.applied_step(region, file);
 
-                if applied == Some(final_step) {
-                    return Ok(JobOutcome::Cached((*file).to_string()));
-                }
-
-                let output_path = self.unpacked_path(region, file);
                 if applied.is_none()
-                    && self.verify_cached_output(region, file, &plan[final_step], &output_path)?
+                    && self.verify_cached_output(
+                        region,
+                        file,
+                        &plan[final_step],
+                        &output_path,
+                        log,
+                    )?
                 {
                     self.set_applied_step(region, file, final_step);
-                    return Ok(JobOutcome::Cached((*file).to_string()));
+                    return Ok(JobOutcome::Cached);
                 }
 
-                self.run_steps(region, file, plan, *first, *last)?;
-                Ok(JobOutcome::Merged((*file).to_string()))
+                if applied.is_some_and(|step| step >= *last) {
+                    log.step(format_args!("[{region}] cached: {file}"));
+                    return Ok(JobOutcome::Cached);
+                }
+
+                let start = match applied {
+                    Some(step) => step + 1,
+                    None => match self.detect_output_step(
+                        region,
+                        file,
+                        plan,
+                        final_step,
+                        &output_path,
+                        log,
+                    ) {
+                        Some(step) if step >= *last => {
+                            self.set_applied_step(region, file, step);
+                            log.step(format_args!("[{region}] cached: {file}"));
+                            return Ok(JobOutcome::Cached);
+                        }
+                        Some(step) => step + 1,
+                        None => 0,
+                    },
+                };
+
+                if start == 0 {
+                    self.run_full_steps(region, file, plan, *last, log)?;
+                } else {
+                    match self.run_incremental_steps(region, file, plan, start, *last, log) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            log.warn(format_args!(
+                                "[{region}] {file} incremental merge failed - retry full merge: {err}"
+                            ));
+                            self.run_full_steps(region, file, plan, *last, log)?;
+                        }
+                    }
+                }
+
+                Ok(JobOutcome::Merged)
             }
         }
     }
 
-    fn run_steps(
+    /// 从头到尾合并计划内的补丁
+    fn run_full_steps(
         &self,
         region: &Region,
         file_name: &str,
         plan: &[String],
-        first: usize,
         last: usize,
+        log: &mut JobLog,
     ) -> Result<()> {
         let output_path = self.unpacked_path(region, file_name);
         FileHandler::resolve_path(&output_path)?;
 
-        let applied = self.applied_step(region, file_name);
-        let from_output = if let Some(step) = applied {
-            step + 1 == first
-        } else {
-            self.output_matches_step(region, file_name, plan, first)
-        };
-
         let origin_path = self.patch_path(region, file_name);
-        let start = if from_output { first } else { 0 };
-        let mut merged = from_output;
+        let mut merged = false;
 
-        for (offset, patch_name) in plan[start..=last].iter().enumerate() {
-            let step = start + offset;
-
+        for (step, patch_name) in plan[..=last].iter().enumerate() {
             if self.registry.is_new_file_patch(patch_name) {
-                log::debug!("[{region}] {file_name} new file: {patch_name}, no merge");
-                self.replace_with_new_file(region, file_name, patch_name, &output_path)?;
+                log.debug(format_args!(
+                    "[{region}] {file_name} new file: {patch_name}, no merge"
+                ));
+                self.replace_with_new_file(region, file_name, patch_name, &output_path, log)?;
                 merged = true;
                 continue;
             }
@@ -360,7 +477,7 @@ impl PatchMerger {
             } else {
                 origin_path.as_path()
             };
-            self.merge_patch_step(region, file_name, patch_name, base_path, &output_path)
+            self.merge_patch_step(region, file_name, patch_name, base_path, &output_path, log)
                 .with_context(|| format!("Merge step {step} failed for patch: {patch_name}"))?;
             merged = true;
         }
@@ -370,25 +487,79 @@ impl PatchMerger {
         Ok(())
     }
 
-    fn output_matches_step(
+    /// 以本地输出为基底增量合并
+    fn run_incremental_steps(
         &self,
         region: &Region,
         file_name: &str,
         plan: &[String],
-        first: usize,
-    ) -> bool {
-        if first == 0 {
-            return false;
+        start: usize,
+        last: usize,
+        log: &mut JobLog,
+    ) -> Result<()> {
+        let output_path = self.unpacked_path(region, file_name);
+        FileHandler::resolve_path(&output_path)?;
+
+        for (offset, patch_name) in plan[start..=last].iter().enumerate() {
+            let step = start + offset;
+
+            if self.registry.is_new_file_patch(patch_name) {
+                log.debug(format_args!(
+                    "[{region}] {file_name} new file: {patch_name}, no merge"
+                ));
+                self.replace_with_new_file(region, file_name, patch_name, &output_path, log)?;
+                continue;
+            }
+
+            self.merge_patch_step(
+                region,
+                file_name,
+                patch_name,
+                &output_path,
+                &output_path,
+                log,
+            )
+            .with_context(|| format!("Merge step {step} failed for patch: {patch_name}"))?;
         }
 
-        let Ok(Some(expected)) = self.expected_resource_hash(region, file_name, &plan[first - 1])
-        else {
-            return false;
-        };
+        self.set_applied_step(region, file_name, last);
 
-        Self::check_hash(&self.unpacked_path(region, file_name), &expected) == Some(true)
+        Ok(())
     }
 
+    /// 探测本地输出所处步骤
+    fn detect_output_step(
+        &self,
+        region: &Region,
+        file_name: &str,
+        plan: &[String],
+        final_step: usize,
+        output_path: &Path,
+        log: &mut JobLog,
+    ) -> Option<usize> {
+        if !output_path.is_file() || final_step == 0 {
+            return None;
+        }
+
+        let actual = FileHandler::compute_md5(output_path)?;
+
+        for step in (0..final_step).rev() {
+            let Some(expected) = self.lookup_resource_hash(region, file_name, &plan[step]) else {
+                continue;
+            };
+
+            if actual.eq_ignore_ascii_case(&expected) {
+                log.debug(format_args!(
+                    "[{region}] {file_name} output matches step {step}"
+                ));
+                return Some(step);
+            }
+        }
+
+        None
+    }
+
+    /// 读取已应用补丁步
     fn applied_step(&self, region: &Region, file_name: &str) -> Option<usize> {
         self.progress
             .read()
@@ -397,6 +568,7 @@ impl PatchMerger {
             .copied()
     }
 
+    /// 记录已应用补丁步
     fn set_applied_step(&self, region: &Region, file_name: &str, step: usize) {
         self.progress
             .write()
@@ -404,6 +576,7 @@ impl PatchMerger {
             .insert((region.clone(), file_name.to_string()), step);
     }
 
+    /// 获取解包目标列表
     fn unpack_targets(&self, region: &Region) -> Result<Vec<String>> {
         if !self.use_resource_regex {
             return Ok(self.unpack_filenames.clone());
@@ -430,6 +603,7 @@ impl PatchMerger {
         Ok(targets)
     }
 
+    /// 加载区域合并计划
     fn load_plans(&self, region: &Region) -> Result<Arc<RegionPlans>> {
         if let Some(cached) = self.plans_cache.read().unwrap().get(region) {
             return Ok(Arc::clone(cached));
@@ -451,6 +625,7 @@ impl PatchMerger {
         Ok(plans)
     }
 
+    /// 构建单个资源的补丁计划
     fn merge_plan(&self, region: &Region, file_name: &str) -> Result<Vec<String>> {
         let manifest = self.load_patch_manifest(region)?;
         let suffix = format!(".{file_name}");
@@ -469,21 +644,26 @@ impl PatchMerger {
         Ok(plan.into_iter().map(str::to_string).collect())
     }
 
+    /// 用新文件补丁替换本地输出
     fn replace_with_new_file(
         &self,
         region: &Region,
         file_name: &str,
         patch_name: &str,
         output_path: &Path,
+        log: &mut JobLog,
     ) -> Result<()> {
         let patch_path = self.patch_path(region, patch_name);
-        let expected_hash = self.expected_resource_hash(region, file_name, patch_name)?;
+        let expected_hash = self.expected_resource_hash(region, file_name, patch_name, log)?;
 
         FileHandler::copy_file(&patch_path, output_path)?;
 
-        log::debug!("[{region}] {file_name} replaced by {patch_name} (new file)");
+        log.step(format_args!("[{region}] merge: {file_name}"));
+        log.debug(format_args!(
+            "[{region}] {file_name} replaced by {patch_name} (new file)"
+        ));
         if let Some(expected) = &expected_hash
-            && !Self::verify_hash(region, output_path, expected, Some(patch_name))
+            && !Self::verify_hash(region, output_path, expected, Some(patch_name), log)
         {
             return Err(AppError::message(format!(
                 "Hash mismatch after replace: {patch_name}"
@@ -493,6 +673,7 @@ impl PatchMerger {
         Ok(())
     }
 
+    /// 应用单个补丁并校验
     fn merge_patch_step(
         &self,
         region: &Region,
@@ -500,14 +681,15 @@ impl PatchMerger {
         patch_name: &str,
         base_path: &Path,
         output_path: &Path,
+        log: &mut JobLog,
     ) -> Result<()> {
         let patch_path = self.patch_path(region, patch_name);
-        let expected_hash = self.expected_resource_hash(region, file_name, patch_name)?;
+        let expected_hash = self.expected_resource_hash(region, file_name, patch_name, log)?;
 
         let patch_hash = FileHandler::compute_md5(&patch_path).with_context(|| {
             format!("Failed to compute MD5 for patch: {}", patch_path.display())
         })?;
-        log::debug!("[{region}] {patch_name} hex={patch_hash}");
+        log.debug(format_args!("[{region}] {patch_name} hex: {patch_hash}"));
 
         let base_data = Self::read_file(base_path)?;
         let patch_data = Self::read_file(&patch_path)?;
@@ -516,31 +698,47 @@ impl PatchMerger {
         std::fs::write(output_path, &merged)
             .with_context(|| format!("Failed to write merged result: {}", output_path.display()))?;
 
+        log.step(format_args!("[{region}] merge: {file_name}"));
         if let Some(expected) = &expected_hash {
-            log::debug!("[{region}] {file_name} merged hex={expected}");
-            if !Self::verify_hash(region, output_path, expected, Some(patch_name)) {
+            log.debug(format_args!(
+                "[{region}] {file_name} merged hex: {expected}"
+            ));
+            if !Self::verify_hash(region, output_path, expected, Some(patch_name), log) {
                 return Err(AppError::message(format!(
                     "Hash mismatch after merge: {patch_name}"
                 )));
             }
         } else {
-            log::warn!("[{region}] merged {patch_name} without hash verification");
+            log.warn(format_args!(
+                "[{region}] merged {patch_name} without hash verification"
+            ));
         }
 
         Ok(())
     }
 
-    /// 返回是否真的写了文件 false 表示本地产物已是期望状态 直接跳过
-    fn copy_original_file(&self, region: &Region, file_name: &str) -> Result<bool> {
+    /// 复制本体文件并返回是否写入
+    fn copy_original_file(
+        &self,
+        region: &Region,
+        file_name: &str,
+        log: &mut JobLog,
+    ) -> Result<bool> {
         let output_path = self.unpacked_path(region, file_name);
-        let expected_hash = self.expected_original_hash(region, file_name)?;
+        let expected_hash = self.expected_original_hash(region, file_name, log)?;
 
         if output_path.is_file() {
-            log::debug!("[{region}] {file_name} already exists, verifying expected hash");
-            if Self::verify_hash(region, &output_path, &expected_hash, Some(file_name)) {
+            log.debug(format_args!(
+                "[{region}] {file_name} already exists, verifying expected hash"
+            ));
+            if Self::check_hash(&output_path, &expected_hash) == Some(true) {
+                log.step(format_args!("[{region}] cached: {file_name}"));
+                log.info(format_args!("[{region}] hash ok: {file_name}"));
                 return Ok(false);
             }
-            log::debug!("[{region}] {file_name} hash mismatch, overwriting with the source file");
+            log.debug(format_args!(
+                "[{region}] {file_name} hash mismatch, overwriting with the source file"
+            ));
         }
 
         let origin_path = self.patch_path(region, file_name);
@@ -548,11 +746,14 @@ impl PatchMerger {
 
         let origin_hash = FileHandler::compute_md5(&origin_path)
             .with_context(|| format!("Failed to compute MD5 for: {}", origin_path.display()))?;
-        log::debug!("[{region}] {file_name} no merge required, hex={origin_hash}");
+        log.debug(format_args!(
+            "[{region}] {file_name} no merge required, hex: {origin_hash}"
+        ));
 
         FileHandler::copy_file(&origin_path, &output_path)?;
 
-        if !Self::verify_hash(region, &output_path, &expected_hash, Some(file_name)) {
+        log.step(format_args!("[{region}] copy: {file_name}"));
+        if !Self::verify_hash(region, &output_path, &expected_hash, Some(file_name), log) {
             return Err(AppError::message(format!(
                 "Hash mismatch original file: {file_name}"
             )));
@@ -561,40 +762,73 @@ impl PatchMerger {
         Ok(true)
     }
 
+    /// 校验本地输出是否已是最终状态
     fn verify_cached_output(
         &self,
         region: &Region,
         file_name: &str,
         patch_name: &str,
         output_path: &Path,
+        log: &mut JobLog,
     ) -> Result<bool> {
-        let Some(expected_hash) = self.expected_resource_hash(region, file_name, patch_name)?
+        if !output_path.is_file() {
+            log.debug(format_args!(
+                "[{region}] {file_name} output not found, will generate"
+            ));
+            return Ok(false);
+        }
+
+        let Some(expected_hash) =
+            self.expected_resource_hash(region, file_name, patch_name, log)?
         else {
             return Ok(false);
         };
 
-        if !output_path.is_file() {
-            log::debug!("[{region}] {file_name} output not found, will generate");
-            return Ok(false);
+        log.debug(format_args!(
+            "[{region}] {file_name} verifying cached output"
+        ));
+        log.debug(format_args!("[{region}] latest patch: {patch_name}"));
+        log.debug(format_args!("[{region}] expected hex: {expected_hash}"));
+
+        if Self::check_hash(output_path, &expected_hash) == Some(true) {
+            log.step(format_args!("[{region}] cached: {file_name}"));
+            log.info(format_args!("[{region}] hash ok: {file_name}"));
+            return Ok(true);
         }
 
-        log::debug!("[{region}] {file_name} verifying cached output");
-        log::debug!("[{region}] latest patch: {patch_name}");
-        log::debug!("[{region}] expected hex: {expected_hash}");
+        log.debug(format_args!(
+            "[{region}] {file_name} output hash differs from final, checking base"
+        ));
 
-        Ok(Self::verify_hash(
-            region,
-            output_path,
-            &expected_hash,
-            Some(file_name),
-        ))
+        Ok(false)
     }
 
+    /// 查询补丁步期望hash
+    fn lookup_resource_hash(
+        &self,
+        region: &Region,
+        file_name: &str,
+        patch_name: &str,
+    ) -> Option<String> {
+        let mani_path = self.update_mani_path(region, file_name, patch_name);
+
+        if let Ok(hash) = self.read_resource_hash(region, &mani_path, file_name) {
+            return Some(hash);
+        }
+
+        match self.expected_hash_for_patch(region, file_name, patch_name) {
+            Ok(Some(hash)) => Some(hash),
+            _ => None,
+        }
+    }
+
+    /// 查询补丁步期望hash
     fn expected_resource_hash(
         &self,
         region: &Region,
         file_name: &str,
         patch_name: &str,
+        log: &mut JobLog,
     ) -> Result<Option<String>> {
         let mani_path = self.update_mani_path(region, file_name, patch_name);
 
@@ -602,30 +836,33 @@ impl PatchMerger {
             return Ok(Some(hash));
         }
 
-        // 本地清单补丁里没有这个资源 通常是它属于旧客户端版本
-        // 用补丁条目自身的版本与附加路径取回对应版本的清单再查
         match self.expected_hash_for_patch(region, file_name, patch_name) {
             Ok(Some(hash)) => {
-                log::debug!("[{region}] {file_name} hash from version manifest");
+                log.debug(format_args!(
+                    "[{region}] {file_name} hash from version manifest"
+                ));
                 Ok(Some(hash))
             }
             Ok(None) => {
-                log::warn!("[{region}] {file_name} absent from {}", mani_path.display());
-                log::warn!("[{region}] skip hash verification ");
+                log.warn(format_args!(
+                    "[{region}] {file_name} absent from {}",
+                    mani_path.display()
+                ));
+                log.warn(format_args!("[{region}] skip hash verification"));
                 Ok(None)
             }
             Err(err) => {
-                log::warn!(
+                log.warn(format_args!(
                     "[{region}] {file_name} absent from {} and version lookup failed: {err}",
                     mani_path.display()
-                );
-                log::warn!("[{region}] skip hash verification ");
+                ));
+                log.warn(format_args!("[{region}] skip hash verification"));
                 Ok(None)
             }
         }
     }
 
-    /// 取回补丁所属波次的清单补丁 再从中查期望 hash
+    /// 远程清单中查询期望hash
     fn expected_hash_for_patch(
         &self,
         region: &Region,
@@ -653,6 +890,7 @@ impl PatchMerger {
             .map(|hash| hash.to_string()))
     }
 
+    /// 加载解码清单
     fn load_decoded_manifest(&self, region: &Region) -> Result<Arc<ResourceEntries>> {
         if let Some(cached) = self.decoded_cache.read().unwrap().get(region) {
             return Ok(Arc::clone(cached));
@@ -674,7 +912,7 @@ impl PatchMerger {
         Ok(entries)
     }
 
-    /// 下载 {server}/{route}/{version}/{additional_path}/{root_mani} 并缓存
+    /// 下载并缓存远程清单
     fn remote_mani(
         &self,
         region: &Region,
@@ -691,6 +929,11 @@ impl PatchMerger {
             return Ok(Arc::clone(cached));
         }
 
+        let _guard = self.remote_lock.lock().unwrap();
+        if let Some(cached) = self.remote_cache.read().unwrap().get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+
         let path = self
             .patch_source_dir
             .join(region.as_str())
@@ -701,10 +944,9 @@ impl PatchMerger {
 
         if !path.is_file() {
             let url = self.remote_mani_url(region, version, additional_path, mani_name)?;
-            let bytes = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(self.requester.get_bytes(&url))
-            })
-            .with_context(|| format!("Failed to fetch manifest: {url}"))?;
+            let bytes = self
+                .fetch_remote_bytes(&url)
+                .with_context(|| format!("Failed to fetch manifest: {url}"))?;
 
             FileHandler::write_bytes(&bytes, &path)?;
         }
@@ -718,6 +960,25 @@ impl PatchMerger {
         Ok(reader)
     }
 
+    /// 工作线程请求远程资源
+    fn fetch_remote_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let future = self.requester.get_bytes(url);
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return Ok(tokio::task::block_in_place(|| handle.block_on(future))?);
+        }
+
+        if let Some(handle) = &self.runtime {
+            return Ok(handle.block_on(future)?);
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(runtime.block_on(future)?)
+    }
+
+    /// 拼接远程清单地址
     fn remote_mani_url(
         &self,
         region: &Region,
@@ -740,19 +1001,34 @@ impl PatchMerger {
         .join("/"))
     }
 
-    fn expected_original_hash(&self, region: &Region, file_name: &str) -> Result<String> {
+    /// 查询本体资源期望 hash
+    fn expected_original_hash(
+        &self,
+        region: &Region,
+        file_name: &str,
+        log: &mut JobLog,
+    ) -> Result<String> {
         let mani_path = self.add_mani_path(region);
 
         match self.read_resource_hash(region, &mani_path, file_name) {
             Ok(hash) => Ok(hash),
             Err(err) if !self.use_resource_regex => Err(err),
-            Err(err) => self.fallback_hash(region, file_name, err),
+            Err(err) => self.fallback_hash(region, file_name, err, log),
         }
     }
 
-    fn fallback_hash(&self, region: &Region, file_name: &str, cause: AppError) -> Result<String> {
+    /// 从补丁清单回退查询 hash
+    fn fallback_hash(
+        &self,
+        region: &Region,
+        file_name: &str,
+        cause: AppError,
+        log: &mut JobLog,
+    ) -> Result<String> {
         if !self.use_resource_regex {
-            log::warn!("[{region}] no hash for {file_name}, use patch manifest");
+            log.warn(format_args!(
+                "[{region}] no hash for {file_name}, use patch manifest"
+            ));
         }
 
         let manifest = self.load_patch_manifest(region)?;
@@ -760,10 +1036,10 @@ impl PatchMerger {
         manifest
             .get(file_name)
             .map(|entry| {
-                log::debug!(
+                log.debug(format_args!(
                     "[{region}] {file_name} hash fallback from patch manifest: {}",
                     entry.hash
-                );
+                ));
                 entry.hash.clone()
             })
             .ok_or_else(|| {
@@ -773,12 +1049,14 @@ impl PatchMerger {
             })
     }
 
+    /// 补丁清单路径
     fn patch_manifest_path(&self, region: &Region) -> PathBuf {
         self.manifest_output_dir
             .join(region.as_str())
             .join(&self.patch_manifest_filename)
     }
 
+    /// 补丁来源路径
     fn patch_path(&self, region: &Region, patch_name: &str) -> PathBuf {
         self.patch_source_dir
             .join(region.as_str())
@@ -786,6 +1064,7 @@ impl PatchMerger {
             .join(patch_name)
     }
 
+    /// 解包输出路径
     fn unpacked_path(&self, region: &Region, patch_name: &str) -> PathBuf {
         self.unpack_output_dir
             .join(region.as_str())
@@ -793,6 +1072,7 @@ impl PatchMerger {
             .join(patch_name)
     }
 
+    /// 清单文件路径
     fn mani_file_path(&self, region: &Region, prefix: &str) -> PathBuf {
         let filename = format!("{prefix}.{}", self.root_mani_filename);
         self.patch_source_dir
@@ -801,12 +1081,14 @@ impl PatchMerger {
             .join(filename)
     }
 
+    /// 补丁更新清单路径
     fn update_mani_path(&self, region: &Region, file_name: &str, patch_name: &str) -> PathBuf {
         let mani_prefix = self.mani_prefix(file_name, patch_name);
 
         self.mani_file_path(region, &mani_prefix)
     }
 
+    /// 计算清单补丁前缀
     fn mani_prefix(&self, file_name: &str, patch_name: &str) -> String {
         let suffix = format!(".{file_name}");
         let patch = patch_name.strip_suffix(&suffix).unwrap_or(patch_name);
@@ -815,6 +1097,7 @@ impl PatchMerger {
         format!("{stem}{}", self.update_manifest_patch_tag)
     }
 
+    /// 附加清单路径
     fn add_mani_path(&self, region: &Region) -> PathBuf {
         let filename = if self.use_resource_regex {
             &self.root_mani_filename
@@ -828,6 +1111,7 @@ impl PatchMerger {
             .join(filename)
     }
 
+    /// 加载补丁清单
     fn load_patch_manifest(&self, region: &Region) -> Result<Arc<ResourceEntries>> {
         if let Some(cached) = self.manifest_cache.read().unwrap().get(region) {
             return Ok(Arc::clone(cached));
@@ -846,6 +1130,7 @@ impl PatchMerger {
         Ok(cached)
     }
 
+    /// 加载清单文件
     fn load_mani(&self, region: &Region, mani_path: &Path) -> Result<Arc<ManiReader>> {
         if let Some(cached) = self.mani_cache.read().unwrap().get(mani_path) {
             return Ok(Arc::clone(cached));
@@ -861,6 +1146,7 @@ impl PatchMerger {
         Ok(cached)
     }
 
+    /// 读取资源期望 hash
     fn read_resource_hash(
         &self,
         region: &Region,
@@ -880,12 +1166,14 @@ impl PatchMerger {
             })
     }
 
+    /// 读取文件内容
     fn read_file(path: &Path) -> Result<Vec<u8>> {
         std::fs::read(path)
             .with_context(|| format!("Failed to read: {}", path.display()))
             .map_err(AppError::from)
     }
 
+    /// 确保本体文件存在
     fn ensure_origin_exists(&self, origin_path: &Path) -> Result<()> {
         if origin_path.is_file() {
             return Ok(());
@@ -897,6 +1185,7 @@ impl PatchMerger {
         )))
     }
 
+    /// 比较文件 md5
     fn check_hash(path: &Path, expected: &str) -> Option<bool> {
         if !path.is_file() {
             return None;
@@ -904,30 +1193,34 @@ impl PatchMerger {
         FileHandler::compute_md5(path).map(|actual| actual.eq_ignore_ascii_case(expected))
     }
 
+    /// 校验文件 md5 并记录日志
     fn verify_hash(
         region: &Region,
         path: impl AsRef<Path>,
         expected: &str,
         label: Option<&str>,
+        log: &mut JobLog,
     ) -> bool {
         let path = path.as_ref();
         let label = label.unwrap_or_default();
 
         match Self::check_hash(path, expected) {
             Some(true) => {
-                log::info!("[{region}] hash ok: {label}");
+                log.info(format_args!("[{region}] hash ok: {label}"));
                 true
             }
             Some(false) => {
                 let actual = FileHandler::compute_md5(path).unwrap_or_default();
-                log::warn!("[{region}] hash mismatch: {label} actual={actual} want={expected}");
+                log.warn(format_args!(
+                    "[{region}] hash mismatch: {label} actual: {actual} want: {expected}"
+                ));
                 false
             }
             None => {
                 if !path.is_file() {
-                    log::warn!("[{region}] missing file: {}", path.display());
+                    log.warn(format_args!("[{region}] missing file: {}", path.display()));
                 } else {
-                    log::error!("[{region}] md5 failed: {}", path.display());
+                    log.error(format_args!("[{region}] md5 failed: {}", path.display()));
                 }
                 false
             }
@@ -935,6 +1228,7 @@ impl PatchMerger {
     }
 }
 
+/// 应用 bsdiff 补丁
 pub fn apply_bsdiff(base: &[u8], patch: &[u8], patch_name: &str) -> Result<Vec<u8>> {
     let patcher =
         Bspatch::new(patch).with_context(|| format!("Invalid bsdiff patch: {patch_name}"))?;
@@ -949,15 +1243,212 @@ pub fn apply_bsdiff(base: &[u8], patch: &[u8], patch_name: &str) -> Result<Vec<u
 
 #[cfg(test)]
 mod tests {
-    use super::apply_bsdiff;
+    use std::path::{Path, PathBuf};
+
     use qbsdiff::Bsdiff;
 
+    use super::{PatchMerger, apply_bsdiff};
+    use crate::config::AppConfig;
+    use crate::model::{Region, ResourceEntries, ResourceEntry};
+
+    /// 生成bsdiff补丁
     fn patch_of(base: &[u8], target: &[u8]) -> Vec<u8> {
         let mut patch = Vec::new();
         Bsdiff::new(base, target)
             .compare(std::io::Cursor::new(&mut patch))
             .expect("qbsdiff should produce a patch");
         patch
+    }
+
+    /// 计算十六进制md5
+    fn md5_hex(data: &[u8]) -> String {
+        use md5::{Digest, Md5};
+        hex::encode(Md5::digest(data))
+    }
+
+    /// 写入测试文件
+    fn write_file(path: &Path, data: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, data).unwrap();
+    }
+
+    /// 写入测试清单
+    fn write_mani(path: &Path, file_name: &str, hash: &str) {
+        write_file(path, format!("{file_name}|{hash}|1|4201\n").as_bytes());
+    }
+
+    /// 构造资源条目
+    fn resource_entry(name: &str, hash: &str, version: u64) -> ResourceEntry {
+        ResourceEntry {
+            file_name: name.to_string(),
+            hash: hash.to_string(),
+            version,
+            additional_path: String::new(),
+        }
+    }
+
+    /// 构造合并测试环境
+    fn merge_fixture(
+        origin: &[u8],
+        mid: &[u8],
+        latest: &[u8],
+    ) -> (tempfile::TempDir, PatchMerger, Region, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest_dir = root.join("Manifest");
+        let patch_dir = root.join("Metadata");
+        let unpack_dir = root.join("Unpack");
+        let region = Region::new("JP");
+        let platform_root = patch_dir.join(region.as_str()).join("win");
+
+        let patch1 = patch_of(origin, mid);
+        let patch2 = patch_of(mid, latest);
+        write_file(&platform_root.join("p_1_u.res.bin"), &patch1);
+        write_file(&platform_root.join("p_2_u.res.bin"), &patch2);
+        write_file(&platform_root.join("res.bin"), origin);
+        write_mani(
+            &platform_root.join("p_1_m.ss_win.mani"),
+            "res.bin",
+            &md5_hex(mid),
+        );
+        write_mani(
+            &platform_root.join("p_2_m.ss_win.mani"),
+            "res.bin",
+            &md5_hex(latest),
+        );
+        write_mani(
+            &platform_root.join("ss_win_add.mani"),
+            "res.bin",
+            &md5_hex(origin),
+        );
+
+        let mut entries = ResourceEntries::new();
+        entries.insert(
+            "res.bin".into(),
+            resource_entry("res.bin", &md5_hex(origin), 1),
+        );
+        entries.insert(
+            "p_1_u.res.bin".into(),
+            resource_entry("p_1_u.res.bin", &md5_hex(&patch1), 2),
+        );
+        entries.insert(
+            "p_2_u.res.bin".into(),
+            resource_entry("p_2_u.res.bin", &md5_hex(&patch2), 3),
+        );
+
+        let manifest_path = manifest_dir
+            .join(region.as_str())
+            .join("win_patch_manifest.json");
+        std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        file_utils::FileHandler::write_json(&entries, &manifest_path).unwrap();
+
+        let mut app = AppConfig::default();
+        app.task.client.registry.unpack_files = vec!["res.bin".into()];
+        app.task.client.flags.op.use_resource_regex = false;
+        app.task.client.filepath.manifest = manifest_dir.to_string_lossy().to_string();
+        app.task.client.filepath.patch = patch_dir.to_string_lossy().to_string();
+        app.task.client.filepath.unpack = unpack_dir.to_string_lossy().to_string();
+        app.task.client.filename.patch_manifest = "win_patch_manifest.json".into();
+        app.task.client.filename.root_mani = "ss_win.mani".into();
+        app.task.client.filename.add_mani = "ss_win_add.mani".into();
+        app.network.concurrency = 4;
+
+        let merger = PatchMerger::from_app_config(&app);
+        let origin_path = platform_root.join("res.bin");
+
+        (dir, merger, region, origin_path)
+    }
+
+    #[test]
+    fn incremental_merge_reuses_matching_output_base() {
+        let origin = b"origin payload".repeat(32);
+        let mid = b"mid payload".repeat(32);
+        let latest = b"latest payload".repeat(32);
+        let (dir, merger, region, origin_path) = merge_fixture(&origin, &mid, &latest);
+        let output = dir
+            .path()
+            .join("Unpack")
+            .join("JP")
+            .join("win")
+            .join("res.bin");
+        write_file(&output, &mid);
+        std::fs::remove_file(&origin_path).unwrap();
+        std::fs::remove_file(dir.path().join("Metadata/JP/win/p_1_u.res.bin")).unwrap();
+
+        let stats = merger.apply_tier(&region, 2).unwrap();
+
+        assert_eq!(stats.merged, 1);
+        assert_eq!(std::fs::read(&output).unwrap(), latest);
+    }
+
+    #[test]
+    fn full_merge_builds_from_origin_when_output_missing() {
+        let origin = b"origin payload".repeat(32);
+        let mid = b"mid payload".repeat(32);
+        let latest = b"latest payload".repeat(32);
+        let (dir, merger, region, _origin_path) = merge_fixture(&origin, &mid, &latest);
+        let output = dir
+            .path()
+            .join("Unpack")
+            .join("JP")
+            .join("win")
+            .join("res.bin");
+
+        let stats = merger.apply_tier(&region, 2).unwrap();
+
+        assert_eq!(stats.merged, 1);
+        assert_eq!(std::fs::read(&output).unwrap(), latest);
+    }
+
+    #[test]
+    fn cached_output_matching_final_hash_skips_merge() {
+        let origin = b"origin payload".repeat(32);
+        let mid = b"mid payload".repeat(32);
+        let latest = b"latest payload".repeat(32);
+        let (dir, merger, region, origin_path) = merge_fixture(&origin, &mid, &latest);
+        let output = dir
+            .path()
+            .join("Unpack")
+            .join("JP")
+            .join("win")
+            .join("res.bin");
+        write_file(&output, &latest);
+        std::fs::remove_file(&origin_path).unwrap();
+        std::fs::remove_file(dir.path().join("Metadata/JP/win/p_1_u.res.bin")).unwrap();
+        std::fs::remove_file(dir.path().join("Metadata/JP/win/p_2_u.res.bin")).unwrap();
+
+        let stats = merger.apply_tier(&region, 2).unwrap();
+
+        assert_eq!(stats.cached, 1);
+        assert_eq!(stats.merged, 0);
+        assert_eq!(std::fs::read(&output).unwrap(), latest);
+    }
+
+    #[test]
+    fn incremental_failure_falls_back_to_full_merge() {
+        let origin = b"origin payload".repeat(32);
+        let mid = b"mid payload".repeat(32);
+        let latest = b"latest payload".repeat(32);
+        let (dir, merger, region, _origin_path) = merge_fixture(&origin, &mid, &latest);
+        let output = dir
+            .path()
+            .join("Unpack")
+            .join("JP")
+            .join("win")
+            .join("res.bin");
+
+        let first = merger.apply_tier(&region, 1).unwrap();
+        assert_eq!(first.merged, 1);
+        assert_eq!(std::fs::read(&output).unwrap(), mid);
+
+        write_file(&output, b"corrupted output bytes");
+
+        let stats = merger.apply_tier(&region, 2).unwrap();
+
+        assert_eq!(stats.merged, 1);
+        assert_eq!(std::fs::read(&output).unwrap(), latest);
     }
 
     #[test]

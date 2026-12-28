@@ -15,18 +15,18 @@ pub struct CustomFileList {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum UncensorSource {
-    /// 与官方清单匹配后下载 区域取配置里的来源区域
+    /// 配置区域匹配下载
     #[default]
     ConfigRegion,
-    /// 与官方清单匹配后下载 区域由命令行指定
+    /// 指定区域匹配下载
     Region(Region),
-    /// 直接用默认地址上的同名资源下载
+    /// 默认地址下载
     DefaultUrl,
     /// 使用自定义文件列表
     CustomFiles {
         /// 自定义文件列表路径
         path: PathBuf,
-        /// 可选的区域覆盖 未指定时用文件列表里的区域
+        /// 区域覆盖项
         region: Option<Region>,
     },
 }

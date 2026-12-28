@@ -1,4 +1,4 @@
-//! `model::launcher` 的集成测试（原 `src/model/launcher.rs` 内单测迁移）
+//! launcher模块集成测试
 
 use ss_resource_fetcher::model::{LauncherFilter, LauncherSelect, LauncherSource, Region};
 

@@ -24,7 +24,7 @@ pub struct ConfigOverride {
     pub path: Vec<String>,
     /// 命令行原始输入
     pub raw: String,
-    /// 解析后的值 None 表示删除该键
+    /// 解析后的值
     pub value: Option<Value>,
 }
 

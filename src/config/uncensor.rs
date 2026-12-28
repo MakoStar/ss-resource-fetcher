@@ -116,7 +116,7 @@ impl UncensorTaskConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UncensorRouteConfig {
-    /// 清单在该服务器上的路径 含 {platform} 占位符
+    /// 清单路由路径
     #[serde(rename = "MANIFEST")]
     pub manifest: String,
 }
@@ -148,7 +148,7 @@ impl Default for UncensorServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UncensorFileNameConfig {
-    /// 清单文件名 含 {platform} 占位符
+    /// 清单文件名
     #[serde(rename = "MANIFEST")]
     pub manifest: String,
 }

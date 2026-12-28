@@ -24,7 +24,7 @@ pub struct ClientTaskConfig {
     #[serde(rename = "SERVERS")]
     pub servers: IndexMap<String, ClientServerConfig>,
 
-    /// 文件名（平台相关）
+    /// 平台文件名
     #[serde(rename = "FILENAME")]
     pub filename: ClientFileNameConfig,
 
@@ -123,11 +123,11 @@ impl ClientTaskConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientRouteConfig {
-    /// 清单路由（平台相关）
+    /// 平台清单路由
     #[serde(rename = "MANIFEST")]
     pub manifest: String,
 
-    /// 资源路由（平台相关）
+    /// 平台资源路由
     #[serde(rename = "RESOURCE")]
     pub resource: String,
 }
@@ -338,11 +338,11 @@ pub struct ClientRegistryConfig {
     #[serde(rename = "RES_PATTERNS")]
     pub res_patterns: Vec<String>,
 
-    /// 补丁标签前缀 加载时从 PATCH_UPDATE_TAG 链接进来 不参与序列化
+    /// 补丁标签前缀
     #[serde(skip)]
     pub patch_prefix: String,
 
-    /// 纳入下载的资源补丁标签 加载时从 PATCH_UPDATE_TAG 链接进来 不参与序列化
+    /// 下载补丁标签
     #[serde(skip)]
     pub patch_tags: Vec<String>,
 

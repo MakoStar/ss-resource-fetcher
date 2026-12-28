@@ -1,4 +1,4 @@
-//! `model::patch` 的集成测试（原 `src/model/patch.rs` 内单测迁移）
+//! patch模块集成测试
 
 use ss_resource_fetcher::config::{AppConfig, ClientRegistryConfig};
 use ss_resource_fetcher::model::{PatchRef, apply_order};
@@ -93,10 +93,7 @@ fn patches_older_than_base_are_dropped() {
     assert_eq!(order(None, &[("p_1_u.char_2d_13901.unity3d", 91)]).len(), 1);
 }
 
-/// 同版本的增量补丁排在整文件补丁之后时不能丢
-///
-/// TW 的 ui_activity__510007.unity3d 只有补丁条目 p_8_n(143) p_10_u(143) p_11_u(146)
-/// 丢掉 p_10_u 会让 p_11_u 找不到底座 直接报 bsdiff 失败
+/// 同版本增量补丁顺序不能丢
 #[test]
 fn same_version_delta_after_new_file_is_kept() {
     let kept = order(
@@ -120,7 +117,7 @@ fn same_version_delta_after_new_file_is_kept() {
     );
 }
 
-/// 同版本的多个增量补丁要按序号全部保留 不能按版本号去重
+/// 同版本增量补丁按序号保留
 #[test]
 fn duplicate_version_deltas_are_all_kept() {
     let kept = order(
@@ -138,7 +135,7 @@ fn duplicate_version_deltas_are_all_kept() {
     );
 }
 
-/// 高版本之后的低版本补丁是过时的 不能插回链里
+/// 低版本补丁过时不能插回链里
 #[test]
 fn older_delta_after_newer_is_dropped() {
     let kept = order(
@@ -157,10 +154,7 @@ fn older_delta_after_newer_is_dropped() {
     );
 }
 
-/// 首个补丁与本体同版本时不能丢 否则后面的补丁丢失基准
-///
-/// 用 <= 判过时会丢掉 p_1_u，p_2_u 拿本体当基准直接报
-/// `bsdiff apply failed: ... failed to fill whole buffer`
+/// 首个补丁与本体同版本时不能丢
 #[test]
 fn first_patch_matching_base_version_is_kept() {
     let kept = order(
@@ -175,7 +169,7 @@ fn first_patch_matching_base_version_is_kept() {
     assert_eq!(kept, vec!["p_1_u.win.unity3d", "p_2_u.win.unity3d"]);
 }
 
-/// 同版本首个补丁被丢时 后续补丁可能跑完 bsdiff 但结果不对 表现为 hash mismatch
+/// 首个补丁丢失会校验失败
 #[test]
 fn first_patch_matching_base_version_merges_in_order() {
     let kept = order(

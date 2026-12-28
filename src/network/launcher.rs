@@ -23,7 +23,7 @@ const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
 
 pub struct LauncherFetcher {
-    /// launcher 端点配置
+    /// 启动器端点配置
     settings: LauncherTaskConfig,
     /// 资源输出目录
     output_dir: PathBuf,
@@ -35,7 +35,7 @@ pub struct LauncherFetcher {
     patterns: Vec<Regex>,
     /// 指定下载的文件名
     files: Vec<String>,
-    /// 是否按清单里的 path 建目录保存
+    /// 是否按清单路径保存
     keep_path: bool,
     /// 是否下载清单里的全部资源
     all_files: bool,
@@ -69,7 +69,7 @@ impl LauncherFetcher {
             app.task.launcher.patterns()?.to_vec(),
             HttpFetcher::new(&app.build_fetcher_config()),
         )
-        .map(|fetcher| fetcher.with_concurrency(app.network.concurrency))
+        .map(|fetcher| fetcher.with_concurrency(app.network.download_concurrency()))
     }
 
     pub fn with_concurrency(mut self, n: usize) -> Self {

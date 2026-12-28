@@ -1,22 +1,36 @@
+<div align="center">
+
 # ss-resource-fetcher
 
-[![CI](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/ci.yml/badge.svg)](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/ci.yml)
+A multi-region resource fetcher for StellaSora
 
-[English](README.en.md) | 简体中文
+[![CI Test](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/ci.yml)
+[![Release](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/release.yml/badge.svg)](https://github.com/MakoStar/ss-resource-fetcher/actions/workflows/release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/MakoStar/ss-resource-fetcher?display_name=tag&sort=semver)](https://github.com/MakoStar/ss-resource-fetcher/releases/latest)
 
-《StellaSora》多区域资源抓取工具。流水线：拉取清单 → AES-128-CBC 解密 → protobuf 解码 → 提取补丁清单 → 下载资源 → bsdiff 合并，覆盖 CN / EN / JP / KR / TW 五个区域。
+English | [简体中文](README.zh-CN.md)
 
-## 功能特性
+</div>
 
-- 三条独立链路：`client` 资源流水线、`launcher` 启动器包、`uncensor` 反和谐包
-- 按波次（tier）下载与合并，补丁链前后依赖完整还原到最新版本
-- 哈希校验 + 跨运行缓存，重复运行不重复下载与合并
-- 平台感知：`DEFAULT_PLATFORM` 切换 win / and / ios，产物按平台分目录
-- 命令行可覆盖任意配置项，无需改文件
+---
 
-## 安装
+A multi-region resource fetcher for StellaSora, covering `CN` / `EN` / `JP` / `KR` / `TW`.
 
-需要 Rust 1.85+（edition 2024）。
+Full pipeline: fetch manifest → AES-128-CBC decrypt → protobuf decode → extract patch manifest → download resources → bsdiff merge.
+
+## Features
+
+- Three independent pipelines: `client` resources, `launcher` pack, and `uncensor` pack
+- Tiered download and merge restoring the full patch dependency chain to the latest version
+- Supports incremental patches and whole-file `_n` patches, verifies the final hash before merging, and performs incremental merges when local output matches a previous base
+- Unified download concurrency and merge threading, with defaults of `16` downloads and `8` merge threads applied to every task
+- Hash verification and cross-run cache, automatically skipping downloaded files and merged artifacts on repeated runs
+- Platform aware: `GLOBAL.DEFAULT_PLATFORM` switches between `win` / `and` / `ios`, with outputs separated by platform
+- Any config item can be overridden from the command line without editing config files
+
+## Requirements and Build
+
+Requires Rust 1.85+ with edition 2024.
 
 ```bash
 git clone https://github.com/MakoStar/ss-resource-fetcher.git
@@ -24,98 +38,153 @@ cd ss-resource-fetcher
 cargo build --release
 ```
 
-可执行文件位于 `target/release/ResourceFetcher`，下文简写为 `ResourceFetcher`。
+The binary is located at `target/release/ResourceFetcher`, or `ResourceFetcher.exe` on Windows, referred to as `ResourceFetcher` below.
 
-## 使用方法
+## Quick Start
 
 ```bash
-ResourceFetcher client                 # 完整流水线：拉清单 → 下载 → 合并 → 版本 JSON
-ResourceFetcher client -r              # 仅 dump 清单，不下载
-ResourceFetcher launcher -a            # 下载 launcher 全部资源
-ResourceFetcher uncensor -r CN         # 下载 CN 的反和谐资源包
+ResourceFetcher client                 # full pipeline: manifest → download → merge → version JSON
+ResourceFetcher client -r              # record root manifest and version info only, no merge
+ResourceFetcher launcher -r CN -a      # download all CN launcher resources
+ResourceFetcher launcher -r CN -p '\.unity3d$' -k
+ResourceFetcher uncensor -r CN         # download the CN uncensor pack
+ResourceFetcher uncensor -d            # download uncensor resources from the default URL
 ```
 
-不带参数运行只打印帮助。三个子命令各管一条独立链路：
+Custom uncensor file list `custom.json`:
 
-| 子命令 | 说明 |
+```json
+{
+  "region": "CN",
+  "files": ["win.unity3d"]
+}
+```
+
+```bash
+ResourceFetcher uncensor -c -p custom.json
+```
+
+## Subcommands
+
+| Subcommand | Description |
 | --- | --- |
-| `client` | 常规资源流水线（下载 + 合并 + 版本 JSON） |
-| `launcher` | 下载 launcher 资源包 |
-| `uncensor` | 下载反和谐资源包 |
+| `client` | Client resource pipeline that downloads and merges patches and generates version info |
+| `launcher` | Download launcher packs with region and file scope selection |
+| `uncensor` | Download uncensor packs in region, default URL, or custom list mode |
 
-`launcher` 的下载范围必须显式指定（`-a` / `-p` / `-f` / `-e` 四选一）；`uncensor` 支持区域、默认地址、自定义名单三种模式。
+Common options:
 
-## 修改配置
+| Subcommand | Option | Description |
+| --- | --- | --- |
+| `client` | `-r, --record` | Record root manifest and version info only |
+| `client` | `-f, --filter_outdated [BOOL]` | Whether to filter outdated patches, defaults to `true` |
+| `launcher` | `-r, --region <REGION>` | Target region, defaults to the configured default region |
+| `launcher` | `-a, --all` | Download every file in the manifest |
+| `launcher` | `-p, --pattern <REGEX>` | Filter resource names by regex, repeatable |
+| `launcher` | `-f, --file <NAME>` | Download by file name or manifest path, repeatable |
+| `launcher` | `-e, --regex [BOOL]` | Whether to enable regex matching |
+| `launcher` | `-k, --keep` | Keep relative manifest paths when saving |
+| `uncensor` | `-r, --region <REGION>` | Match and download from the specified region manifest |
+| `uncensor` | `-d, --default` | Download same-named resources directly from the default URL |
+| `uncensor` | `-c, --custom` | Use a custom file list, requires `-p` |
+| `uncensor` | `-p, --path <PATH>` | Path to the custom file list JSON |
+| `uncensor` | `-m, --manifest [BOOL]` | Whether to save resource and patch manifest JSON, defaults to `true` |
 
-默认使用内置默认值，**不写入任何文件**。修改配置有两种方式：
+Run `ResourceFetcher <subcommand> --help` for all options of each subcommand.
 
-**临时覆盖** —— `-s 段.键=值`，仅本次运行生效，可重复传入：
+## Configuration
+
+Built-in defaults are used and no files are written by default. Configuration supports temporary overrides and persistent files.
+
+### Temporary Overrides
+
+Use `-s SECTION.KEY=VALUE` for the current run only, repeatable. Use `-d KEY` to remove a config item.
 
 ```bash
-ResourceFetcher client -s DEFAULT_REGION=JP
-ResourceFetcher client -s DEFAULT_PLATFORM=and            # win / and / ios
-ResourceFetcher client -s PATCH_TAGS=[u,n]                # 把整文件补丁也纳入下载
-ResourceFetcher -d TASK.CLIENT.SERVERS.CN client          # 移除某个配置项
+ResourceFetcher client -s GLOBAL.DEFAULT_REGION=JP
+ResourceFetcher client -s GLOBAL.DEFAULT_PLATFORM=and
+ResourceFetcher client -s PATCH_UPDATE_TAG.PATCH_TAGS=[u,n]
+ResourceFetcher client -s NETWORK.CONCURRENCY=24
+ResourceFetcher client -s NETWORK.MERGE_THREADS=8
+ResourceFetcher client -s NETWORK.ENABLE_CONCURRENCY=false
+ResourceFetcher -d TASK.CLIENT.SERVERS.CN client
 ```
 
-**持久化配置** —— 先生成配置文件再手改：
+Arrays use brackets, for example `-s 'TASK.CLIENT.REGISTRY.UNPACK_FILES=[data.arcx,lua.arcx]'`. Repeating the same key appends values.
+
+### Persistent Config
 
 ```bash
-ResourceFetcher --gen_config        # 生成 ss-resource-fetcher.toml（覆盖已有）
-ResourceFetcher --print_keys        # 列出全部键、类型与默认值
+ResourceFetcher --gen_config                    # generate ss-resource-fetcher.toml, overwrites existing file
+ResourceFetcher --gen_config --add_comments=cn  # generate config with Chinese comments
+ResourceFetcher --print_keys                    # list all config keys, types, and defaults
 ```
 
-配置文件为 TOML，按 `GLOBAL` / `NETWORK` / `PATCH_UPDATE_TAG` / `TASK.CLIENT` / `TASK.LAUNCHER` / `TASK.UNCENSOR` 分段组织。数组用方括号（`-s 'FILES=[a,b]'`），重复传同一个键则追加；平台相关字段存储的是当前平台的真实值，切换 `DEFAULT_PLATFORM` 后下次加载自动跟随。
+The config file is TOML and organized into the following sections:
 
-## 命令行参数
-
-以 `--help` 为准：
-
-```text
-$ ResourceFetcher --help
-Multi-region resource fetcher for StellaSora: fetch, decrypt, decode and merge hotfix patches.
-
-Usage: ResourceFetcher [OPTIONS] [COMMAND]
-
-Commands:
-  client    Client resource pipeline
-  launcher  Download the launcher pack
-  uncensor  Download the uncensor pack
-  help      Print this message or the help of the given subcommand(s)
-
-Options:
-  -s, --set <KEY=VALUE>        Override a config item, repeatable
-  -g, --gen_config[=<BOOL>]    Write the config file, unset=skip, true=generate (overwrites) [possible values: true, false]
-  -a, --add_comments [<LANG>]  Write comments into the generated config, cn or en [possible values: cn, en]
-      --log_level <LEVEL>      Log level: off, error, warn, info, debug, trace [default: info]
-  -p, --print_keys             Print every -s KEY=VALUE key with type and default
-  -d, --del <KEY>              Remove a config item, repeatable
-  -h, --help                   Print help
-  -V, --version                Print version
-```
-
-各子命令的参数见 `ResourceFetcher <子命令> --help`。
-
-## 输出
-
-产物统一落在 `output/` 下，按 `<任务>/<区域>/<平台>/` 分层：
-
-| 目录 | 内容 |
+| Section | Description |
 | --- | --- |
-| `output/Manifest` | 清单与补丁清单 |
-| `output/Metadata` | 下载的补丁资源，跨运行复用的缓存 |
-| `output/Unpack` | 合并后的解包产物 |
-| `output/Uncensor/` | 反和谐产物（`Manifest` / `Metadata` / `Resource` / `Default`） |
-| `output/Launcher` | launcher 资源与清单 |
+| `GLOBAL` | Default region and default platform |
+| `NETWORK` | Network timeouts, retries, download concurrency, and merge threads |
+| `FILE_EXTENSION` | Manifest file extensions |
+| `PATCH_UPDATE_TAG` | Patch prefixes, suffixes, and download tags |
+| `TASK.CLIENT` | Client resource task configuration |
+| `TASK.LAUNCHER` | Launcher resource task configuration |
+| `TASK.UNCENSOR` | Uncensor resource task configuration |
 
-哈希一致的文件自动跳过，日志标记 `cached:`；需要强制重新下载时设 `IS_OVERWRITE_RESOURCE`。
+Platform-related fields are resolved to real values for the current platform and automatically follow changes to `GLOBAL.DEFAULT_PLATFORM` on the next load.
 
-## 开发
+### Concurrency and Multithreading
+
+| Config Key | Default | Description |
+| --- | --- | --- |
+| `NETWORK.ENABLE_CONCURRENCY` | `true` | Enable download concurrency and patch merge multithreading |
+| `NETWORK.CONCURRENCY` | `16` | Resource download concurrency |
+| `NETWORK.MERGE_THREADS` | `8` | Patch merge thread count |
+
+- All `client`, `launcher`, and `uncensor` tasks use the concurrency settings above.
+- Disabling `NETWORK.ENABLE_CONCURRENCY` forces download concurrency and merge threads to `1` for every task.
+- For scripts downloading many resources, tune `NETWORK.CONCURRENCY` based on network and machine limits, with a recommended range of `8` to `24`.
+
+## Global Options
+
+| Option | Description |
+| --- | --- |
+| `-s, --set <KEY=VALUE>` | Override a config item, repeatable |
+| `-d, --del <KEY>` | Remove a config item, repeatable |
+| `-g, --gen_config[=<BOOL>]` | Write config file, omitted value means `true`, overwrites existing file |
+| `-a, --add_comments [<LANG>]` | Add comments when generating config, supports `cn` / `en` |
+| `--log_level <LEVEL>` | Log level: `off` / `error` / `warn` / `info` / `debug` / `trace`, defaults to `info` |
+| `-p, --print_keys` | Print all config keys, types, and defaults |
+| `-h, --help` | Print help |
+| `-V, --version` | Print version |
+
+## Output
+
+All outputs are written under `output/`:
+
+| Path | Contents |
+| --- | --- |
+| `output/Manifest/<REGION>/` | Decoded manifests, patch manifests, and optional raw manifests |
+| `output/Manifest/<PLATFORM>_version.json` | Version info JSON for each region |
+| `output/Metadata/<REGION>/<PLATFORM>/` | Downloaded patch resources and manifest cache |
+| `output/Unpack/<REGION>/<PLATFORM>/` | Merged client resource artifacts |
+| `output/Uncensor/` | Uncensor manifests, cache, merged resources, and default URL downloads |
+| `output/Launcher/<REGION>/` | Launcher resources and manifests |
+
+Downloaded files and merged artifacts are hash-verified, and cache hits are logged as `cached:`. To force re-downloading, enable the `OVERWRITE_RESOURCE` flag for the corresponding task, for example:
 
 ```bash
-cargo test                 # 185 个测试：src/** 内联单元测试 + tests/ 集成测试
-cargo clippy --all-targets
+ResourceFetcher client -s TASK.CLIENT.FLAGS.OP.OVERWRITE_RESOURCE=true
+ResourceFetcher launcher -s TASK.LAUNCHER.FLAGS.OP.OVERWRITE_RESOURCE=true
+```
+
+## Development
+
+```bash
 cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```
 
-`tests/fixtures/` 存放服务端真实数据（明文清单、bsdiff 补丁），用于锁住格式兼容性；合成数据验证算法逻辑，真实夹具验证格式，两者互补。
+There are currently 194 tests covering inline unit tests in `src/**` and integration tests in `tests/`. `tests/fixtures/` stores real server data to lock down format compatibility, while synthetic data verifies algorithm behavior.

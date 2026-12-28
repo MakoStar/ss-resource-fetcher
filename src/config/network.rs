@@ -12,7 +12,7 @@ pub struct NetworkConfig {
     #[serde(rename = "VERIFY_TLS")]
     pub verify_tls: bool,
 
-    /// 请求超时时间（秒）
+    /// 请求超时秒数
     #[serde(rename = "TIMEOUT_SECS")]
     pub timeout_secs: u64,
 
@@ -20,7 +20,7 @@ pub struct NetworkConfig {
     #[serde(rename = "TOTAL_RETRIES")]
     pub total_retries: u32,
 
-    /// 退避基准间隔（毫秒）
+    /// 退避基准毫秒
     #[serde(rename = "BACKOFF_BASE_MS")]
     pub backoff_base_ms: u32,
 
@@ -28,15 +28,23 @@ pub struct NetworkConfig {
     #[serde(rename = "POOL_MAX_IDLE")]
     pub pool_max_idle: usize,
 
+    /// 是否启用并发与合并多线程
+    #[serde(rename = "ENABLE_CONCURRENCY")]
+    pub enable_concurrency: bool,
+
     /// 资源下载并发数
     #[serde(rename = "CONCURRENCY")]
     pub concurrency: usize,
 
-    /// 最小重试延迟（毫秒）
+    /// 补丁合并线程数
+    #[serde(rename = "MERGE_THREADS")]
+    pub merge_threads: usize,
+
+    /// 最小重试毫秒
     #[serde(rename = "MIN_RETRY_DELAY_MS")]
     pub min_retry_delay_ms: u64,
 
-    /// 最大重试延迟（秒）
+    /// 最大重试秒数
     #[serde(rename = "MAX_RETRY_DELAY_SECS")]
     pub max_retry_delay_secs: u64,
 
@@ -60,7 +68,9 @@ impl Default for NetworkConfig {
             total_retries: 2,
             backoff_base_ms: 1000,
             pool_max_idle: 50,
-            concurrency: 8,
+            enable_concurrency: true,
+            concurrency: 16,
+            merge_threads: 8,
             min_retry_delay_ms: 500,
             max_retry_delay_secs: 30,
             headers,
@@ -69,6 +79,24 @@ impl Default for NetworkConfig {
 }
 
 impl NetworkConfig {
+    /// 获取实际下载并发数
+    pub fn download_concurrency(&self) -> usize {
+        if self.enable_concurrency {
+            self.concurrency.max(1)
+        } else {
+            1
+        }
+    }
+
+    /// 获取实际合并线程数
+    pub fn merge_threads(&self) -> usize {
+        if self.enable_concurrency {
+            self.merge_threads.max(1)
+        } else {
+            1
+        }
+    }
+
     pub fn build_fetcher_config(&self) -> FetcherConfig {
         let headers: HashMap<_, _> = self
             .headers
@@ -86,8 +114,34 @@ impl NetworkConfig {
             )
             .verify_tls(self.verify_tls)
             .pool_max_idle(self.pool_max_idle)
-            .concurrency(self.concurrency)
+            .concurrency(self.download_concurrency())
             .headers(headers)
             .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NetworkConfig;
+
+    #[test]
+    fn concurrency_switch_disables_parallelism() {
+        let defaults = NetworkConfig::default();
+        assert_eq!(defaults.download_concurrency(), 16);
+        assert_eq!(defaults.merge_threads(), 8);
+
+        let mut config = NetworkConfig {
+            concurrency: 6,
+            merge_threads: 3,
+            ..NetworkConfig::default()
+        };
+        assert_eq!(config.download_concurrency(), 6);
+        assert_eq!(config.merge_threads(), 3);
+        assert_eq!(config.build_fetcher_config().concurrency, 6);
+
+        config.enable_concurrency = false;
+        assert_eq!(config.download_concurrency(), 1);
+        assert_eq!(config.merge_threads(), 1);
+        assert_eq!(config.build_fetcher_config().concurrency, 1);
     }
 }

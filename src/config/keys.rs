@@ -26,7 +26,7 @@ struct Row {
 struct Section {
     /// 分类标题 即该分类的段路径
     title: String,
-    /// 分类下的全部键 扁平展示 不再分子段
+    /// 分类下的全部键
     rows: Vec<Row>,
 }
 

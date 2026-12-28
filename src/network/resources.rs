@@ -83,7 +83,7 @@ impl ResourcesFetcher {
             app.global.default_platform.clone(),
             app.server_urls(),
             app.task.client.flags.op.overwrite_resource,
-            app.network.concurrency,
+            app.network.download_concurrency(),
             HttpFetcher::new(&app.build_fetcher_config()),
         )
     }

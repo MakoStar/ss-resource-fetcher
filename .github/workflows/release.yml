@@ -81,7 +81,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" dist/
-          cp README.md README.en.md dist/
+          cp README.md README.zh-CN.md dist/
 
       - name: Archive
         shell: bash

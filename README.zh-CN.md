@@ -30,7 +30,7 @@
 
 ## 环境与构建
 
-需要 Rust 1.85+，使用 edition 2024。
+需要 Rust 1.99.1+，使用 edition 2024。
 
 ```bash
 git clone https://github.com/MakoStar/ss-resource-fetcher.git

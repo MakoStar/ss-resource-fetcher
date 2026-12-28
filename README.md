@@ -30,7 +30,7 @@ Full pipeline: fetch manifest → AES-128-CBC decrypt → protobuf decode → ex
 
 ## Requirements and Build
 
-Requires Rust 1.85+ with edition 2024.
+Requires Rust 1.99.1+ with edition 2024.
 
 ```bash
 git clone https://github.com/MakoStar/ss-resource-fetcher.git

@@ -60,8 +60,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # aws-lc-rs (the rustls crypto provider) compiles C and needs a MinGW
-      # linker plus nasm for the x86_64 assembler paths.
       - name: Install MinGW toolchain
         if: matrix.target == 'x86_64-pc-windows-gnu'
         run: |
@@ -79,9 +77,16 @@ jobs:
       - name: Stage files
         shell: bash
         run: |
+          version="${GITHUB_REF#refs/tags/}"
+          raw_name="ResourceFetcher-${version}-${{ matrix.name }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            raw_name="${raw_name}.exe"
+          fi
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" dist/
           cp README.md README.zh-CN.md dist/
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "${raw_name}"
+          echo "raw_binary=${raw_name}" >> "$GITHUB_ENV"
 
       - name: Archive
         shell: bash
@@ -100,7 +105,7 @@ jobs:
         shell: bash
         run: |
           cd "$(dirname "$artifact")"
-          sha256sum "$(basename "$artifact")" > "SHA256SUMS-${{ matrix.name }}"
+          sha256sum "$(basename "$artifact")" "$raw_binary" > "SHA256SUMS-${{ matrix.name }}"
           cat "SHA256SUMS-${{ matrix.name }}"
 
       - uses: actions/upload-artifact@v6
@@ -109,6 +114,7 @@ jobs:
           path: |
             *.tar.gz
             *.zip
+            ResourceFetcher-*
             SHA256SUMS-*
           if-no-files-found: error
 

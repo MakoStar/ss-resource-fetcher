@@ -12,9 +12,9 @@ use crate::storage::push_platform;
 use crate::uncensor::UncensorTarget;
 
 pub struct UncensorPatchFetcher {
-    /// 第三方反和谐清单的完整下载地址
+    /// 反和谐清单地址
     manifest_url: String,
-    /// 清单落盘路径 跟随当前模式的输出目录
+    /// 清单输出路径
     manifest_output_path: std::path::PathBuf,
     /// 清单下载器
     requester: HttpFetcher,

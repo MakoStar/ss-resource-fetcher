@@ -1,4 +1,4 @@
-//! `model::uncensor` 的集成测试（原 `src/model/uncensor.rs` 内单测迁移）
+//! uncensor模块集成测试
 
 use std::path::PathBuf;
 

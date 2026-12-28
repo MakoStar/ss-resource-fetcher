@@ -26,7 +26,7 @@ struct Row {
 struct Section {
     /// 分类标题 即该分类的段路径
     title: String,
-    /// 分类下的全部键 扁平展示 不再分子段
+    /// 分类下的全部键
     rows: Vec<Row>,
 }
 
@@ -195,10 +195,10 @@ fn section_of(path: &str) -> String {
     let mut parts = path.split('.');
     let head = parts.next().unwrap_or(path).to_string();
 
-    if head == SPLIT_SECTION {
-        if let Some(second) = parts.next() {
-            return format!("{head}.{second}");
-        }
+    if head == SPLIT_SECTION
+        && let Some(second) = parts.next()
+    {
+        return format!("{head}.{second}");
     }
 
     head

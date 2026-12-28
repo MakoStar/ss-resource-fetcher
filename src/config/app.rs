@@ -230,6 +230,14 @@ impl AppConfig {
             anyhow::bail!("NETWORK.TIMEOUT_SECS must be greater than 0");
         }
 
+        if self.network.concurrency == 0 {
+            anyhow::bail!("NETWORK.CONCURRENCY must be greater than 0");
+        }
+
+        if self.network.merge_threads == 0 {
+            anyhow::bail!("NETWORK.MERGE_THREADS must be greater than 0");
+        }
+
         if self.task.client.flags.op.use_resource_regex {
             for pattern in &self.task.client.registry.res_patterns {
                 regex::Regex::new(pattern)
@@ -265,6 +273,14 @@ mod tests {
     fn default_config_is_valid() {
         let config = AppConfig::default();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn zero_merge_threads_is_rejected() {
+        let mut config = AppConfig::default();
+        config.network.merge_threads = 0;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("NETWORK.MERGE_THREADS"));
     }
 
     #[test]

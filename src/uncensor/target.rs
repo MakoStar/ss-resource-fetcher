@@ -12,11 +12,11 @@ use crate::uncensor::default::DefaultUrlTarget;
 use crate::uncensor::region::RegionTarget;
 
 pub enum UncensorTarget {
-    /// 与官方区域清单匹配后从区域服务器下载
+    /// 按官方区域清单下载
     Region(Box<RegionTarget>),
     /// 直接从反和谐清单所在目录下载
     DefaultUrl(Box<DefaultUrlTarget>),
-    /// 读取本地自定义文件列表后，与官方区域清单匹配下载
+    /// 按自定义列表匹配下载
     CustomFiles(Box<CustomFilesTarget>),
 }
 

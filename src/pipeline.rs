@@ -22,18 +22,18 @@ use crate::storage::RegionFileStore;
 pub enum TaskOptions {
     /// 常规资源流水线
     Pipeline {
-        /// 命令行是否强制开关过时补丁过滤
+        /// 强制过时补丁过滤开关
         filter_outdated: Option<bool>,
     },
     /// 只生成清单记录
     Record,
-    /// 只下载 launcher 资源包
+    /// 只下载启动器资源包
     Launcher(LauncherTask),
     /// 只下载反和谐资源包
     Uncensor {
         /// 反和谐资源包的下载来源
         source: UncensorSource,
-        /// 是否保存资源与补丁清单 json
+        /// 是否保存补丁清单
         save_manifest: bool,
     },
 }
@@ -56,7 +56,7 @@ pub struct LauncherTask {
     pub regex: Option<bool>,
     /// 命令行传入的正则与文件列表
     pub filter: LauncherFilter,
-    /// 是否按清单里的 path 建目录保存
+    /// 是否按清单路径保存
     pub keep: bool,
 }
 

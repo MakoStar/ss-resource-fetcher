@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::thread;
 
 use anyhow::Context;
 use file_utils::FileHandler;
@@ -25,22 +26,24 @@ pub struct RegionTarget {
     region: Region,
     /// 反和谐最终资源输出目录
     output_dir: PathBuf,
-    /// 资源注册表 用于解析补丁名里的资源名
+    /// 用于解析补丁资源名
     registry: ClientRegistryConfig,
     /// 清单下载器
     manifest_fetcher: ManifestFetcher,
     /// 清单解密器
     decryptor: ManifestDecryptor,
-    /// 补丁下载器 落到 Metadata 与 run 同一套下载逻辑
+    /// 补丁资源下载器
     patch_fetcher: ResourcesFetcher,
-    /// 清单补丁下载器 落到 Metadata 可跨运行复用
+    /// 清单补丁下载器
     mani_fetcher: ResourcesFetcher,
-    /// 下载的补丁资源目录 Uncensor/Metadata
+    /// 补丁资源目录
     metadata_dir: PathBuf,
     /// 补丁合并器
     merger: UncensorMerger,
     /// 是否强制覆盖已存在的资源
     overwrite: bool,
+    /// 补丁合并线程数
+    merge_threads: usize,
     /// 是否保存清单 json
     save_manifest: bool,
     /// 解码清单存储
@@ -49,7 +52,7 @@ pub struct RegionTarget {
     patch_store: RegionFileStore,
     /// 当前平台 落盘按平台分目录
     platform: String,
-    /// 请求客户端 用于按版本取回清单补丁
+    /// 请求客户端
     requester: HttpFetcher,
     /// 资源服务器地址
     server_url: String,
@@ -57,7 +60,7 @@ pub struct RegionTarget {
     resource_route: String,
     /// 清单补丁标签后缀
     m_suffix: String,
-    /// 根清单文件名 用于拼补丁所属波次的清单名
+    /// 根清单文件名
     root_mani: String,
     /// 按版本取回的清单缓存
     remote_cache: RefCell<HashMap<String, Rc<ManiReader>>>,
@@ -66,7 +69,7 @@ pub struct RegionTarget {
 struct UncensorJob {
     /// 最终输出的资源名
     file: String,
-    /// 本体条目 清单里没有则为 None
+    /// 本体资源条目
     base: Option<ResourceEntry>,
     /// 按版本升序的生效补丁名
     patches: Vec<String>,
@@ -75,10 +78,111 @@ struct UncensorJob {
 struct UncensorPlan {
     /// 最终输出的资源名
     file: String,
-    /// 本体名 整文件补丁可替代本体时为 None
+    /// 本体资源名
     base: Option<String>,
     /// 按版本升序的补丁名
     steps: Vec<String>,
+}
+
+enum MergeKind {
+    Cached,
+    Copied,
+    Merged,
+}
+
+struct MergeOutcome {
+    file: String,
+    kind: MergeKind,
+}
+
+struct MergeContext<'a> {
+    merger: &'a UncensorMerger,
+    region: &'a Region,
+    output_dir: &'a Path,
+    metadata_dir: &'a Path,
+    platform: &'a str,
+    overwrite: bool,
+    expected: &'a IndexMap<String, String>,
+}
+
+impl MergeContext<'_> {
+    fn patch_dir(&self) -> PathBuf {
+        push_platform(self.metadata_dir.join(self.region.as_str()), self.platform)
+    }
+
+    fn output_path(&self, file: &str) -> PathBuf {
+        push_platform(self.output_dir.join(self.region.as_str()), self.platform).join(file)
+    }
+
+    fn is_cached(&self, output: &Path, hash: Option<&String>) -> bool {
+        if self.overwrite {
+            return false;
+        }
+        let Some(hash) = hash else {
+            return false;
+        };
+        output.is_file() && FileHandler::verify_md5(output, hash).is_ok()
+    }
+
+    fn verify_output(&self, output: &Path, expected: Option<&String>, file: &str) -> bool {
+        let Some(expected) = expected else {
+            log::debug!(
+                "[{}] {} no expected hash, verify skipped",
+                self.region,
+                file
+            );
+            return true;
+        };
+        match FileHandler::verify_md5(output, expected) {
+            Ok(()) => {
+                log::info!("[{}] hash ok: {}", self.region, file);
+                true
+            }
+            Err(err) => {
+                log::warn!("[{}] hash mismatch: {} ({err})", self.region, file);
+                false
+            }
+        }
+    }
+
+    fn merge_one(&self, plan: &UncensorPlan) -> Result<MergeOutcome> {
+        let output = self.output_path(&plan.file);
+        let expected_hash = self.expected.get(&plan.file);
+
+        if let Some(hash) = expected_hash {
+            log::debug!("[{}] {} expected hex: {}", self.region, plan.file, hash);
+        } else {
+            log::debug!("[{}] {} no expected hash", self.region, plan.file);
+        }
+
+        if self.is_cached(&output, expected_hash) {
+            log::debug!("[{}] {} verifying cached output", self.region, plan.file);
+            return Ok(MergeOutcome {
+                file: plan.file.clone(),
+                kind: MergeKind::Cached,
+            });
+        }
+
+        let base = plan.base.as_ref().map(|name| self.patch_dir().join(name));
+        let steps: Vec<(&str, PathBuf)> = plan
+            .steps
+            .iter()
+            .map(|name| (name.as_str(), self.patch_dir().join(name)))
+            .collect();
+        self.merger
+            .merge(self.region, &plan.file, base.as_deref(), &steps, &output)?;
+        self.verify_output(&output, expected_hash, &plan.file);
+
+        let kind = if plan.steps.is_empty() {
+            MergeKind::Copied
+        } else {
+            MergeKind::Merged
+        };
+        Ok(MergeOutcome {
+            file: plan.file.clone(),
+            kind,
+        })
+    }
 }
 
 impl RegionTarget {
@@ -117,6 +221,7 @@ impl RegionTarget {
                 platform.clone(),
                 servers.clone(),
                 app.task.client.flags.op.overwrite_resource,
+                app.network.download_concurrency(),
                 requester.clone(),
             ),
             mani_fetcher: ResourcesFetcher::new(
@@ -125,11 +230,13 @@ impl RegionTarget {
                 platform.clone(),
                 servers,
                 app.task.client.flags.op.overwrite_resource,
+                app.network.download_concurrency(),
                 requester.clone(),
             ),
             metadata_dir,
             merger: UncensorMerger::new(app.task.client.registry.clone()),
             overwrite: app.task.client.flags.op.overwrite_resource,
+            merge_threads: app.network.merge_threads(),
             save_manifest,
             resource_store: RegionFileStore::new(
                 manifest_dir,
@@ -317,42 +424,48 @@ impl RegionTarget {
     ) -> Result<MergeStats> {
         let refs: Vec<_> = plans.iter().collect();
         let mut stats = MergeStats::default();
+        let ctx = MergeContext {
+            merger: &self.merger,
+            region: &self.region,
+            output_dir: &self.output_dir,
+            metadata_dir: &self.metadata_dir,
+            platform: &self.platform,
+            overwrite: self.overwrite,
+            expected,
+        };
 
         for (tier, group) in Self::merge_tiers(&self.registry, &refs) {
             logger::tier!("merge {} - {} job(s)", tier_label(tier), group.len());
 
-            for plan in group {
-                let output = self.output_path(&plan.file);
-                let expected_hash = expected.get(&plan.file);
+            for chunk in group.chunks(self.merge_threads.max(1)) {
+                let outcomes = thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|plan| scope.spawn(|| ctx.merge_one(plan)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
 
-                if let Some(hash) = expected_hash {
-                    log::debug!("[{}] {} expected hex: {}", self.region, plan.file, hash);
-                } else {
-                    log::debug!("[{}] {} no expected hash", self.region, plan.file);
+                for outcome in outcomes {
+                    let outcome = outcome?;
+                    match outcome.kind {
+                        MergeKind::Cached => {
+                            logger::step!("[{}] cached: {}", self.region, outcome.file);
+                            stats.cached += 1;
+                        }
+                        MergeKind::Copied => {
+                            logger::step!("[{}] copy: {}", self.region, outcome.file);
+                            stats.copied += 1;
+                        }
+                        MergeKind::Merged => {
+                            logger::step!("[{}] merge: {}", self.region, outcome.file);
+                            stats.merged += 1;
+                        }
+                    }
                 }
-
-                if !self.overwrite && self.is_cached(&output, expected_hash) {
-                    log::debug!("[{}] {} verifying cached output", self.region, plan.file);
-                    logger::step!("[{}] cached: {}", self.region, plan.file);
-                    stats.cached += 1;
-                    continue;
-                }
-
-                if plan.steps.is_empty() {
-                    logger::step!("[{}] copy: {}", self.region, plan.file);
-                } else {
-                    logger::step!("[{}] merge: {}", self.region, plan.file);
-                }
-
-                self.merge_one(plan)?;
-
-                if plan.steps.is_empty() {
-                    stats.copied += 1;
-                } else {
-                    stats.merged += 1;
-                }
-
-                self.verify_output(&output, expected.get(&plan.file), &plan.file);
             }
         }
 
@@ -385,25 +498,6 @@ impl RegionTarget {
         }
 
         tiers.into_iter().collect()
-    }
-
-    fn merge_one(&self, plan: &UncensorPlan) -> Result<()> {
-        let base = plan.base.as_ref().map(|name| self.patch_path(name));
-        let steps: Vec<(&str, PathBuf)> = plan
-            .steps
-            .iter()
-            .map(|name| (name.as_str(), self.patch_path(name)))
-            .collect();
-        let output = self.output_path(&plan.file);
-        log::debug!(
-            "[{}] {} merge plan: base={:?} steps={:?}",
-            self.region,
-            plan.file,
-            plan.base,
-            plan.steps
-        );
-        self.merger
-            .merge(&self.region, &plan.file, base.as_deref(), &steps, &output)
     }
 
     async fn expected_hashes(
@@ -458,14 +552,14 @@ impl RegionTarget {
                 continue;
             };
 
-            if let Some(third) = expected.get(&plan.file) {
-                if !third.eq_ignore_ascii_case(&hash) {
-                    log::debug!(
-                        "[{}] {} uncensor hash differs from mani hash",
-                        self.region,
-                        plan.file
-                    );
-                }
+            if let Some(third) = expected.get(&plan.file)
+                && !third.eq_ignore_ascii_case(&hash)
+            {
+                log::debug!(
+                    "[{}] {} uncensor hash differs from mani hash",
+                    self.region,
+                    plan.file
+                );
             }
 
             expected.insert(plan.file.clone(), hash.to_string());
@@ -474,7 +568,7 @@ impl RegionTarget {
         Ok(expected)
     }
 
-    /// 最新清单补丁里没有该资源时 用它所属补丁的版本与附加路径取回对应波次的清单
+    /// 按补丁版本取回对应清单
     async fn expected_hash_for_patch(
         &self,
         file_name: &str,
@@ -586,28 +680,6 @@ impl RegionTarget {
         let path = self.mani_path(&diff.file_name);
 
         Ok(Some(ManiReader::new(&path, Some(&self.region))?))
-    }
-
-    fn verify_output(&self, output: &Path, expected: Option<&String>, file: &str) -> bool {
-        let Some(expected) = expected else {
-            log::debug!(
-                "[{}] {} no expected hash, verify skipped",
-                self.region,
-                file
-            );
-            return true;
-        };
-
-        match FileHandler::verify_md5(output, expected) {
-            Ok(()) => {
-                log::info!("[{}] hash ok: {}", self.region, file);
-                true
-            }
-            Err(err) => {
-                log::warn!("[{}] hash mismatch: {} ({err})", self.region, file);
-                false
-            }
-        }
     }
 
     async fn fetch_diffs(&self) -> Result<Vec<FileDiff>> {
@@ -757,10 +829,10 @@ impl RegionTarget {
         let mut entries = ResourceEntries::new();
 
         for plan in plans {
-            if let Some(base) = &plan.base {
-                if let Some(diff) = by_name.get(base.as_str()) {
-                    entries.insert(base.clone(), ResourceEntry::from(*diff));
-                }
+            if let Some(base) = &plan.base
+                && let Some(diff) = by_name.get(base.as_str())
+            {
+                entries.insert(base.clone(), ResourceEntry::from(*diff));
             }
 
             for step in &plan.steps {
@@ -771,18 +843,6 @@ impl RegionTarget {
         }
 
         entries
-    }
-
-    fn is_cached(&self, output: &Path, hash: Option<&String>) -> bool {
-        if self.overwrite {
-            return false;
-        }
-
-        let Some(hash) = hash else {
-            return false;
-        };
-
-        output.is_file() && FileHandler::verify_md5(output, hash).is_ok()
     }
 
     fn patch_dir(&self) -> PathBuf {
@@ -797,6 +857,7 @@ impl RegionTarget {
         self.patch_dir().join(name)
     }
 
+    #[cfg(test)]
     fn output_path(&self, file: &str) -> PathBuf {
         push_platform(self.output_dir.join(self.region.as_str()), &self.platform).join(file)
     }

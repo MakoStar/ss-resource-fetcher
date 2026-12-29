@@ -13,7 +13,8 @@ pub static APP_CONFIG: LazyLock<Result<AppConfig>> =
 
 static CONFIG_COMMENTS: AtomicU8 = AtomicU8::new(0);
 static CONFIG_GENERATE: AtomicBool = AtomicBool::new(false);
-static DEFAULT_REGION_FILTERED: AtomicBool = AtomicBool::new(false);
+static CLIENT_REGION_FILTERED: AtomicBool = AtomicBool::new(false);
+static LAUNCHER_REGION_FILTERED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_config_comments(lang: Option<CommentLang>) {
     let value = match lang {
@@ -41,20 +42,23 @@ fn config_generate_enabled() -> bool {
     CONFIG_GENERATE.load(Ordering::Relaxed)
 }
 
-pub fn default_region_filtered() -> bool {
-    DEFAULT_REGION_FILTERED.load(Ordering::Relaxed)
+pub fn client_region_filtered() -> bool {
+    CLIENT_REGION_FILTERED.load(Ordering::Relaxed)
+}
+
+pub fn launcher_region_filtered() -> bool {
+    LAUNCHER_REGION_FILTERED.load(Ordering::Relaxed)
 }
 
 fn apply_default_region_filter(cfg: &mut AppConfig) {
     let default_region = cfg.global.default_region.clone();
-    let mut filtered = false;
 
     if cfg.task.client.flags.op.use_default_region {
         cfg.task
             .client
             .servers
             .retain(|region, _| region == &default_region);
-        filtered = true;
+        CLIENT_REGION_FILTERED.store(true, Ordering::Relaxed);
     }
 
     if cfg.task.launcher.flags.op.use_default_region {
@@ -62,11 +66,7 @@ fn apply_default_region_filter(cfg: &mut AppConfig) {
             .launcher
             .servers
             .retain(|region, _| region == &default_region);
-        filtered = true;
-    }
-
-    if filtered {
-        DEFAULT_REGION_FILTERED.store(true, Ordering::Relaxed);
+        LAUNCHER_REGION_FILTERED.store(true, Ordering::Relaxed);
     }
 }
 

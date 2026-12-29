@@ -4,10 +4,14 @@ use std::path::Path;
 use file_utils::FileHandler;
 use serde_json::{Map, Value};
 
-use crate::config::{AppConfig, ClientRegistryConfig, default_region_filtered};
+use crate::config::{
+    AppConfig, ClientRegistryConfig, client_region_filtered, launcher_region_filtered,
+};
 use crate::error::{AppError, Result};
-use crate::extractor::{GameVersionExtractor, PatchManifestExtractor, PatchVersionExtractor};
-use crate::manifest::{ManifestDecoder, ManifestDecryptor};
+use crate::extractor::{
+    GameVersionExtractor, ManifestStateExtractor, PatchManifestExtractor, PatchVersionExtractor,
+};
+use crate::manifest::{ManiReader, ManifestDecoder, ManifestDecryptor};
 use crate::merger::{MergeStats, PatchMerger};
 use crate::model::{
     LauncherFilter, LauncherSelect, LauncherSource, Region, RegionBytes, RegionFileDiffs,
@@ -27,6 +31,11 @@ pub enum TaskOptions {
     },
     /// 只生成清单记录
     Record,
+    /// 轻量探测清单版本
+    Probe {
+        /// 指定探测区域 空则为全部区域
+        regions: Vec<String>,
+    },
     /// 只下载启动器资源包
     Launcher(LauncherTask),
     /// 只下载反和谐资源包
@@ -88,9 +97,15 @@ impl ResourcePipeline {
     }
 
     pub async fn run(&self, task: &TaskOptions) -> Result<()> {
-        if default_region_filtered()
-            && matches!(task, TaskOptions::Pipeline { .. } | TaskOptions::Record)
-        {
+        let region_filtered = match task {
+            TaskOptions::Launcher(_) => launcher_region_filtered(),
+            TaskOptions::Pipeline { .. } | TaskOptions::Record | TaskOptions::Probe { .. } => {
+                client_region_filtered()
+            }
+            TaskOptions::Uncensor { .. } => false,
+        };
+
+        if region_filtered {
             logger::tips!(
                 "default region enabled, only '{}' kept",
                 self.config.global.default_region
@@ -107,13 +122,98 @@ impl ResourcePipeline {
                 self.run_pipeline(false, *filter_outdated).await
             }
             TaskOptions::Record => self.run_pipeline(true, None).await,
+            TaskOptions::Probe { regions } => self.run_probe(regions).await,
         }
+    }
+
+    async fn run_probe(&self, only_regions: &[String]) -> Result<()> {
+        let regions = self.probe_regions(only_regions)?;
+        let raw = self.fetch_manifests(&regions).await?;
+        let decrypted = self.decrypt_manifests(&raw)?;
+        let decoded = self.decode_manifests(&decrypted)?;
+
+        let fetcher = ResourcesFetcher::from_app_config(self.config);
+        let extractor = ManifestStateExtractor::new(self.config);
+        let root_name = self.config.task.client.filename.root_mani.clone();
+        let mut states = Map::new();
+
+        logger::head!("Probe root manifest {}", region_list(decoded.keys()));
+
+        for (region, diffs) in &decoded {
+            let entry = diffs
+                .iter()
+                .find(|diff| diff.file_name == root_name)
+                .map(ResourceEntry::from)
+                .ok_or_else(|| {
+                    AppError::message(format!(
+                        "[{region}] root manifest '{root_name}' not found in decoded manifest"
+                    ))
+                })?;
+
+            let bytes = fetcher.fetch_fresh_one(region, &root_name, &entry).await?;
+            let content = String::from_utf8_lossy(&bytes);
+            let reader = ManiReader::from_content(&content, &root_name, Some(region));
+            let state = extractor.region_state(&reader, diffs);
+
+            log::info!(
+                "[{region}] RES_VER={} BIN_DIFF_PATCH_VER={} lua={} data={}",
+                state["RES_VER"].as_str().unwrap_or("-"),
+                state["BIN_DIFF_PATCH_VER"],
+                state["FILES"]["lua.arcx"]["Hash"].as_str().unwrap_or("-"),
+                state["FILES"]["data.arcx"]["Hash"].as_str().unwrap_or("-"),
+            );
+
+            states.insert(region.as_str().to_string(), state);
+        }
+
+        if states.is_empty() {
+            return Err(AppError::message("no region probed"));
+        }
+
+        let path = extractor.save(&states)?;
+        logger::succ!("manifest state saved: {}", path.display());
+
+        Ok(())
+    }
+
+    fn probe_regions(&self, only_regions: &[String]) -> Result<Vec<Region>> {
+        let available = self.config.regions();
+
+        if only_regions.is_empty() {
+            return Ok(available);
+        }
+
+        let mut selected = Vec::with_capacity(only_regions.len());
+        for name in only_regions {
+            let region = Region::new(name);
+            let matched = available
+                .iter()
+                .find(|item| item.as_str() == region.as_str())
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::message(format!(
+                        "probe region '{name}' not found. Available: {}",
+                        available
+                            .iter()
+                            .map(|item| item.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?;
+
+            if !selected.contains(&matched) {
+                selected.push(matched);
+            }
+        }
+
+        Ok(selected)
     }
 
     async fn run_pipeline(&self, record: bool, filter_outdated: Option<bool>) -> Result<()> {
         let flags = &self.config.task.client.flags;
+        let regions = self.config.regions();
 
-        let raw = self.fetch_manifests().await?;
+        let raw = self.fetch_manifests(&regions).await?;
         let decrypted = self.decrypt_manifests(&raw)?;
         let decoded = self.decode_manifests(&decrypted)?;
 
@@ -202,22 +302,19 @@ impl ResourcePipeline {
         }
     }
 
-    async fn fetch_manifests(&self) -> Result<RegionBytes> {
+    async fn fetch_manifests(&self, regions: &[Region]) -> Result<RegionBytes> {
         let fetcher = ManifestFetcher::from_app_config(self.config);
         let save = self.config.task.client.flags.save.raw_manifest;
         let mut manifests = RegionBytes::new();
 
-        logger::head!(
-            "Fetch manifest {}",
-            region_list(self.config.regions().iter())
-        );
+        logger::head!("Fetch manifest {}", region_list(regions.iter()));
 
-        for region in self.config.regions() {
-            let bytes = fetcher.fetch_one(&region).await?;
+        for region in regions {
+            let bytes = fetcher.fetch_one(region).await?;
             if save {
-                self.raw_manifest_store.save_bytes(&region, &bytes)?;
+                self.raw_manifest_store.save_bytes(region, &bytes)?;
             }
-            manifests.insert(region, bytes);
+            manifests.insert(region.clone(), bytes);
         }
 
         Ok(manifests)

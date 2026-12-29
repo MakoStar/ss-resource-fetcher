@@ -21,6 +21,7 @@
 ## 功能特性
 
 - 三条独立链路：`client` 客户端资源、`launcher` 启动器包、`uncensor` 反和谐包
+- 轻量清单版本探测：`probe` 只抓取远端清单与根清单，输出与 `ss_win.mani` 字段对齐的各区域状态 JSON，不下载资源也不合并
 - 按波次 `tier` 下载与合并，完整还原补丁依赖链到最新版本
 - 支持增量补丁与整文件 `_n` 补丁，合并前校验最终 hash，命中本地输出时自动增量合并
 - 下载并发与合并多线程统一配置，默认下载并发 `16`，合并线程 `8`，全部任务生效
@@ -45,6 +46,8 @@ cargo build --release
 ```bash
 ResourceFetcher client                 # 完整流水线：拉清单 → 下载 → 合并 → 版本 JSON
 ResourceFetcher client -r              # 仅记录根清单与版本信息，不执行合并
+ResourceFetcher probe                  # 轻量探测：远端清单 + 根清单 → 状态 JSON
+ResourceFetcher probe -r CN,JP         # 仅探测指定区域
 ResourceFetcher launcher -r CN -a      # 下载 CN 启动器全部资源
 ResourceFetcher launcher -r CN -p '\.unity3d$' -k
 ResourceFetcher uncensor -r CN         # 下载 CN 反和谐资源包
@@ -69,6 +72,7 @@ ResourceFetcher uncensor -c -p custom.json
 | 子命令 | 说明 |
 | --- | --- |
 | `client` | 客户端资源流水线，下载并合并补丁后生成版本信息 |
+| `probe` | 轻量清单版本探测，只输出各区域状态 JSON，不下载资源也不合并 |
 | `launcher` | 下载启动器资源包，可指定区域与文件筛选范围 |
 | `uncensor` | 下载反和谐资源包，支持区域、默认地址、自定义列表三种模式 |
 
@@ -78,6 +82,7 @@ ResourceFetcher uncensor -c -p custom.json
 | --- | --- | --- |
 | `client` | `-r, --record` | 仅记录根清单与版本信息 |
 | `client` | `-f, --filter_outdated [BOOL]` | 是否过滤过时补丁，默认 `true` |
+| `probe` | `-r, --region <REGION>` | 指定探测区域，可重复或用逗号分隔，缺省时探测全部已配置区域 |
 | `launcher` | `-r, --region <REGION>` | 指定区域，缺省时使用默认区域配置 |
 | `launcher` | `-a, --all` | 下载清单中的全部文件 |
 | `launcher` | `-p, --pattern <REGEX>` | 按正则筛选资源名，可重复传入 |
@@ -167,6 +172,7 @@ ResourceFetcher --print_keys                    # 列出全部配置键、类型
 | --- | --- |
 | `output/Manifest/<REGION>/` | 解码清单、补丁清单与可选原始清单 |
 | `output/Manifest/<PLATFORM>_version.json` | 各区域版本信息 JSON |
+| `output/Manifest/<PLATFORM>_manifest_state.json` | `probe` 输出的清单状态 JSON，字段对齐 `ss_win.mani`（`RES_VER`、`CLIENT_VER`、`CLIENT_VER_COMP_MODE`、`GAME_VER`、`CLEAR_EXPIRED_FILES`、`BIN_DIFF_PATCH_VER`、`BIN_DIFF_PATCH_INFO` 及关键 `FILES` 的 hash 与版本） |
 | `output/Metadata/<REGION>/<PLATFORM>/` | 下载的补丁资源与清单缓存 |
 | `output/Unpack/<REGION>/<PLATFORM>/` | 合并后的客户端资源产物 |
 | `output/Uncensor/` | 反和谐清单、缓存、合并资源与默认地址下载产物 |
@@ -186,6 +192,3 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
-
-当前共 194 项测试，覆盖 `src/**` 内联单元测试与 `tests/` 集成测试。`tests/fixtures/` 保存服务端真实数据用于锁定格式兼容性，合成数据用于验证算法逻辑。
-

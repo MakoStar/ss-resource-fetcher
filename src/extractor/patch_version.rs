@@ -15,8 +15,8 @@ struct PatchCandidate {
 pub struct PatchVersionExtractor<'a> {
     /// 补丁标签前缀
     patch_tag_prefix: String,
-    /// 补丁标签后缀
-    patch_tag_suffix: String,
+    /// 补丁标签后缀列表
+    patch_tag_suffixes: Vec<String>,
     /// 各区域补丁资源
     all_region_patches: &'a RegionResources,
 }
@@ -25,9 +25,29 @@ impl<'a> PatchVersionExtractor<'a> {
     pub fn from_app_config(app: &AppConfig, all_region_patches: &'a RegionResources) -> Self {
         Self {
             patch_tag_prefix: app.updatetag.patch_prefix.clone(),
-            patch_tag_suffix: app.updatetag.u_suffix.clone(),
+            patch_tag_suffixes: Self::tag_suffixes(app),
             all_region_patches,
         }
+    }
+
+    fn tag_suffixes(app: &AppConfig) -> Vec<String> {
+        let tags = &app.updatetag;
+        let mut suffixes: Vec<String> = tags
+            .patch_tags
+            .iter()
+            .map(|tag| match tag.as_str() {
+                "u" => tags.u_suffix.clone(),
+                "n" => tags.n_suffix.clone(),
+                "m" => tags.m_suffix.clone(),
+                other => format!("_{other}"),
+            })
+            .collect();
+
+        if suffixes.is_empty() {
+            suffixes.push(tags.u_suffix.clone());
+        }
+
+        suffixes
     }
 
     pub fn extract<I, S>(&self, file_suffixes: I) -> Result<Value>
@@ -87,10 +107,15 @@ impl<'a> PatchVersionExtractor<'a> {
     }
 
     fn compile_pattern(&self, file_suffix: &str) -> Result<Regex> {
+        let suffixes: Vec<String> = self
+            .patch_tag_suffixes
+            .iter()
+            .map(|suffix| regex::escape(suffix))
+            .collect();
         let pattern_str = format!(
-            r"^{}(\d+){}\.{}$",
-            self.patch_tag_prefix,
-            self.patch_tag_suffix,
+            r"^{}(\d+)(?:{})\.{}$",
+            regex::escape(&self.patch_tag_prefix),
+            suffixes.join("|"),
             regex::escape(file_suffix),
         );
 
@@ -117,8 +142,10 @@ impl<'a> PatchVersionExtractor<'a> {
             .max_by_key(|candidate| candidate.num)
             .ok_or_else(|| {
                 AppError::message(format!(
-                    "no patch of form '{}.{}' found",
-                    self.patch_tag_suffix, file_suffix,
+                    "no patch of form '{}<N>{}' found for '{}'",
+                    self.patch_tag_prefix,
+                    self.patch_tag_suffixes.join("|"),
+                    file_suffix,
                 ))
             })?;
 
@@ -184,6 +211,64 @@ mod tests {
             .unwrap();
 
         assert_eq!(version, "v11 (p12)");
+    }
+
+    #[test]
+    fn picks_new_file_patch_when_newest() {
+        let mut patches = RegionResources::new();
+        let mut entries = ResourceEntries::new();
+
+        entries.insert("p_12_u.lua.arcx".into(), entry("p_12_u.lua.arcx", 11));
+        entries.insert("p_13_n.lua.arcx".into(), entry("p_13_n.lua.arcx", 12));
+        patches.insert(Region::new("CN"), entries);
+
+        let extractor = extractor_with(&patches);
+        let pattern = extractor.compile_pattern("lua.arcx").unwrap();
+        let resources = patches.get(&Region::new("CN")).unwrap();
+        let version = extractor
+            .match_patch_version(&Region::new("CN"), resources, "lua.arcx", &pattern)
+            .unwrap();
+
+        assert_eq!(version, "v12 (p13)");
+    }
+
+    #[test]
+    fn matches_new_file_patch_only() {
+        let mut patches = RegionResources::new();
+        let mut entries = ResourceEntries::new();
+
+        entries.insert("p_5_n.data.arcx".into(), entry("p_5_n.data.arcx", 21));
+        patches.insert(Region::new("CN"), entries);
+
+        let extractor = extractor_with(&patches);
+        let pattern = extractor.compile_pattern("data.arcx").unwrap();
+        let resources = patches.get(&Region::new("CN")).unwrap();
+        let version = extractor
+            .match_patch_version(&Region::new("CN"), resources, "data.arcx", &pattern)
+            .unwrap();
+
+        assert_eq!(version, "v21 (p5)");
+    }
+
+    #[test]
+    fn ignores_tag_not_in_patch_tags() {
+        let mut patches = RegionResources::new();
+        let mut entries = ResourceEntries::new();
+
+        entries.insert("p_5_n.lua.arcx".into(), entry("p_5_n.lua.arcx", 21));
+        patches.insert(Region::new("CN"), entries);
+
+        let mut config = AppConfig::default();
+        config.updatetag.patch_tags = vec!["u".into()];
+        let extractor = PatchVersionExtractor::from_app_config(&config, &patches);
+        let pattern = extractor.compile_pattern("lua.arcx").unwrap();
+        let resources = patches.get(&Region::new("CN")).unwrap();
+
+        assert!(
+            extractor
+                .match_patch_version(&Region::new("CN"), resources, "lua.arcx", &pattern)
+                .is_err()
+        );
     }
 
     #[test]

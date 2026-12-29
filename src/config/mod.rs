@@ -21,8 +21,8 @@ pub use global::{GlobalConfig, PLATFORMS, resolve_platform_list, resolve_platfor
 pub use keys::print_keys;
 pub use launcher::{LauncherServerConfig, LauncherTaskConfig, compile_patterns};
 pub use loader::{
-    APP_CONFIG, CONFIG_FILE_NAME, config_comments_lang, default_region_filtered,
-    set_config_comments, set_config_generate,
+    APP_CONFIG, CONFIG_FILE_NAME, client_region_filtered, config_comments_lang,
+    launcher_region_filtered, set_config_comments, set_config_generate,
 };
 pub use network::NetworkConfig;
 pub use overrides::{ConfigOverride, apply_overrides, set_config_overrides};

@@ -81,6 +81,18 @@ pub enum Task {
         filter_outdated: Option<bool>,
     },
 
+    /// Probe manifest versions and write state file
+    Probe {
+        /// Region to probe, repeatable, all if unset
+        #[arg(
+            short = 'r',
+            long = "region",
+            value_name = "REGION",
+            value_delimiter = ','
+        )]
+        region: Vec<String>,
+    },
+
     /// Download the launcher pack
     Launcher {
         /// Region to download, all if unset

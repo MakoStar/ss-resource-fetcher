@@ -173,7 +173,7 @@ impl AppConfig {
             }
         }
 
-        let names: [(&str, &str); 11] = [
+        let names: [(&str, &str); 12] = [
             (
                 "CLIENT.FILENAME.RAW_MANIFEST",
                 &self.task.client.filename.raw_manifest,
@@ -194,6 +194,7 @@ impl AppConfig {
                 "CLIENT.FILENAME.VERSION",
                 &self.task.client.filename.version,
             ),
+            ("CLIENT.FILENAME.STATE", &self.task.client.filename.state),
             (
                 "CLIENT.FILENAME.ROOT_MANI",
                 &self.task.client.filename.root_mani,

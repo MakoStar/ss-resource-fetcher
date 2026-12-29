@@ -100,6 +100,15 @@ impl PatchManifestExtractor {
         self.registry.is_fetchable(file_name)
     }
 
+    fn is_base_in_scope(&self, base: &str) -> bool {
+        if self.use_resource_regex {
+            return self.registry.is_base_resource(base)
+                || self.registry.is_base_resource_suffix(base);
+        }
+
+        self.registry.is_fetch_target(base)
+    }
+
     fn is_manifest_patch(&self, key: &str) -> bool {
         key.starts_with(&self.patch_tag_prefix) && key.ends_with(&self.manifest_extension)
     }
@@ -131,13 +140,14 @@ impl PatchManifestExtractor {
                 continue;
             }
 
-            let has_base_row = resources.contains_key(base);
-
             if self.registry.is_new_file_patch(key) {
-                if !has_base_row {
-                    continue;
+                if !self.is_base_in_scope(base) {
+                    dropped.push(key.clone());
                 }
-            } else if !has_base_row {
+                continue;
+            }
+
+            if !resources.contains_key(base) {
                 orphan_delta += 1;
             }
 
@@ -526,6 +536,22 @@ mod tests {
 
         assert!(selected.contains_key("p_3_u.lua.arcx"));
         assert!(!selected.contains_key("p_17_u.Monster_14011.bnk"));
+    }
+
+    #[test]
+    fn name_list_mode_keeps_only_in_scope_new_file_patches() {
+        let extractor = extractor_with_regex(false);
+        let region = Region::new("CN");
+        let diffs = vec![
+            diff("ss_win.mani", 137),
+            diff("p_12_n.char_2d_13901.unity3d", 147),
+            diff("p_12_n.lua.arcx", 148),
+        ];
+
+        let selected = extractor.extract_one(&region, &diffs).unwrap();
+
+        assert!(selected.contains_key("p_12_n.lua.arcx"));
+        assert!(!selected.contains_key("p_12_n.char_2d_13901.unity3d"));
     }
 
     #[test]

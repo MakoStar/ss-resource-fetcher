@@ -1,11 +1,15 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context;
 
 use crate::error::Result;
 use crate::model::Region;
 
+const RES_VER: &str = "RES_VER";
+const CLIENT_VER: &str = "CLIENT_VER";
+const GAME_VER: &str = "GAME_VER";
+const CLIENT_VER_COMP_MODE: &str = "CLIENT_VER_COMP_MODE";
 const BIN_DIFF_PATCH_INFO: &str = "BIN_DIFF_PATCH_INFO";
 const BIN_DIFF_PATCH_VER: &str = "BIN_DIFF_PATCH_VER";
 const CLEAR_EXPIRED_FILES: &str = "CLEAR_EXPIRED_FILES";
@@ -37,8 +41,8 @@ pub struct ManiPatchInfo {
 
 #[derive(Debug)]
 pub struct ManiReader {
-    /// 清单文件路径
-    mani_file_path: PathBuf,
+    /// 清单来源描述
+    source: String,
     /// 资源条目
     resource_data: HashMap<String, ManiResource>,
     /// 配置项
@@ -53,6 +57,14 @@ impl ManiReader {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read mani file: {}", path.display()))?;
 
+        Ok(Self::from_content(
+            &content,
+            path.display().to_string(),
+            region,
+        ))
+    }
+
+    pub fn from_content(content: &str, source: impl Into<String>, region: Option<&Region>) -> Self {
         let mut resource_data = HashMap::new();
         let mut config_data = HashMap::new();
         let mut patch_infos = Vec::new();
@@ -101,30 +113,27 @@ impl ManiReader {
 
         patch_infos.sort_by_key(|info| info.patch_version);
 
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let source = source.into();
 
         match region {
             Some(region) => log::debug!(
-                "[{region}] parsed {name} resources={} configs={}",
+                "[{region}] parsed {source} resources={} configs={}",
                 resource_data.len(),
                 config_data.len()
             ),
             None => log::debug!(
-                "parsed {name} resources={} configs={}",
+                "parsed {source} resources={} configs={}",
                 resource_data.len(),
                 config_data.len()
             ),
         }
 
-        Ok(Self {
-            mani_file_path: path,
+        Self {
+            source,
             resource_data,
             config_data,
             patch_infos,
-        })
+        }
     }
 
     fn parse_patch_info(value: &str) -> Option<ManiPatchInfo> {
@@ -159,6 +168,30 @@ impl ManiReader {
             .is_some_and(|value| value == "1")
     }
 
+    pub fn resource_version(&self) -> Option<&str> {
+        self.config_value(RES_VER)
+    }
+
+    pub fn client_version(&self) -> Option<&str> {
+        self.config_value(CLIENT_VER)
+    }
+
+    pub fn game_version(&self) -> Option<&str> {
+        self.config_value(GAME_VER)
+    }
+
+    pub fn client_version_comp_mode(&self) -> Option<&str> {
+        self.config_value(CLIENT_VER_COMP_MODE)
+    }
+
+    pub fn config_value(&self, key: &str) -> Option<&str> {
+        self.config_data.get(key).map(String::as_str)
+    }
+
+    pub fn get_resource(&self, file_name: &str) -> Option<&ManiResource> {
+        self.resource_data.get(file_name)
+    }
+
     pub fn resources(&self) -> Vec<&ManiResource> {
         let mut items: Vec<_> = self.resource_data.values().collect();
         items.sort_by(|a, b| a.file.cmp(&b.file));
@@ -168,10 +201,7 @@ impl ManiReader {
 
     pub fn get_resource_hash_by_patch(&self, patch_name: &str) -> Option<&str> {
         if self.resource_data.is_empty() {
-            log::warn!(
-                "manifest resource data is empty for {:?}",
-                self.mani_file_path
-            );
+            log::warn!("manifest resource data is empty for {}", self.source);
             return None;
         }
 
@@ -183,9 +213,9 @@ impl ManiReader {
     pub fn get_config_value_by_key(&self, key: &str) -> Option<&str> {
         if self.config_data.is_empty() {
             log::warn!(
-                "{} - manifest config data is empty for {:?}",
+                "{} - manifest config data is empty for {}",
                 key,
-                self.mani_file_path
+                self.source
             );
             return None;
         }

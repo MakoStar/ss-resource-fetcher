@@ -31,7 +31,7 @@ impl Default for UpdateTagConfig {
             u_suffix: "_u".into(),
             n_suffix: "_n".into(),
             m_suffix: "_m".into(),
-            patch_tags: vec!["u".into()],
+            patch_tags: vec!["u".into(), "n".into()],
         }
     }
 }

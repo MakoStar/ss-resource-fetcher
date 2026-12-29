@@ -430,15 +430,18 @@ impl ClientRegistryConfig {
         self.patch_tag(file_name) == Some(NEW_FILE_PATCH_TAG)
     }
 
-    pub fn is_fetchable(&self, file_name: &str) -> bool {
+    pub fn is_fetch_target(&self, name: &str) -> bool {
         let compiled = self.compiled();
 
-        compiled.fetch_names.contains(file_name)
+        compiled.fetch_names.contains(name)
             || compiled
                 .fetch_extensions
                 .iter()
-                .any(|extension| file_name.ends_with(extension.as_str()))
-            || self.is_patch_resource(file_name)
+                .any(|extension| name.ends_with(extension.as_str()))
+    }
+
+    pub fn is_fetchable(&self, file_name: &str) -> bool {
+        self.is_fetch_target(file_name) || self.is_patch_resource(file_name)
     }
 }
 
@@ -459,7 +462,7 @@ impl Default for ClientRegistryConfig {
                 r"^icon-[0-9A-Za-z]+\.unity3d$".into(),
             ],
             patch_prefix: "p_".into(),
-            patch_tags: vec![DELTA_PATCH_TAG.into()],
+            patch_tags: vec![DELTA_PATCH_TAG.into(), NEW_FILE_PATCH_TAG.into()],
             compiled: OnceLock::new(),
         }
     }

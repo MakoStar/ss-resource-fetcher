@@ -4,7 +4,9 @@ use std::path::Path;
 use file_utils::FileHandler;
 use serde_json::{Map, Value};
 
-use crate::config::{AppConfig, ClientRegistryConfig, default_region_filtered};
+use crate::config::{
+    AppConfig, ClientRegistryConfig, client_region_filtered, launcher_region_filtered,
+};
 use crate::error::{AppError, Result};
 use crate::extractor::{GameVersionExtractor, PatchManifestExtractor, PatchVersionExtractor};
 use crate::manifest::{ManifestDecoder, ManifestDecryptor};
@@ -88,9 +90,13 @@ impl ResourcePipeline {
     }
 
     pub async fn run(&self, task: &TaskOptions) -> Result<()> {
-        if default_region_filtered()
-            && matches!(task, TaskOptions::Pipeline { .. } | TaskOptions::Record)
-        {
+        let region_filtered = match task {
+            TaskOptions::Launcher(_) => launcher_region_filtered(),
+            TaskOptions::Pipeline { .. } | TaskOptions::Record => client_region_filtered(),
+            TaskOptions::Uncensor { .. } => false,
+        };
+
+        if region_filtered {
             logger::tips!(
                 "default region enabled, only '{}' kept",
                 self.config.global.default_region

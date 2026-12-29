@@ -21,6 +21,7 @@ Full pipeline: fetch manifest → AES-128-CBC decrypt → protobuf decode → ex
 ## Features
 
 - Three independent pipelines: `client` resources, `launcher` pack, and `uncensor` pack
+- Lightweight manifest version probe: `probe` fetches only the remote manifest and root manifest, then writes per-region state JSON aligned with `ss_win.mani` fields without downloading resources or merging
 - Tiered download and merge restoring the full patch dependency chain to the latest version
 - Supports incremental patches and whole-file `_n` patches, verifies the final hash before merging, and performs incremental merges when local output matches a previous base
 - Unified download concurrency and merge threading, with defaults of `16` downloads and `8` merge threads applied to every task
@@ -45,6 +46,8 @@ The binary is located at `target/release/ResourceFetcher`, or `ResourceFetcher.e
 ```bash
 ResourceFetcher client                 # full pipeline: manifest → download → merge → version JSON
 ResourceFetcher client -r              # record root manifest and version info only, no merge
+ResourceFetcher probe                  # lightweight probe: manifest + root manifest → state JSON
+ResourceFetcher probe -r CN,JP         # probe selected regions only
 ResourceFetcher launcher -r CN -a      # download all CN launcher resources
 ResourceFetcher launcher -r CN -p '\.unity3d$' -k
 ResourceFetcher uncensor -r CN         # download the CN uncensor pack
@@ -69,6 +72,7 @@ ResourceFetcher uncensor -c -p custom.json
 | Subcommand | Description |
 | --- | --- |
 | `client` | Client resource pipeline that downloads and merges patches and generates version info |
+| `probe` | Lightweight manifest version probe that writes per-region state JSON without downloading resources or merging |
 | `launcher` | Download launcher packs with region and file scope selection |
 | `uncensor` | Download uncensor packs in region, default URL, or custom list mode |
 
@@ -78,6 +82,7 @@ Common options:
 | --- | --- | --- |
 | `client` | `-r, --record` | Record root manifest and version info only |
 | `client` | `-f, --filter_outdated [BOOL]` | Whether to filter outdated patches, defaults to `true` |
+| `probe` | `-r, --region <REGION>` | Region to probe, repeatable or comma separated, all configured regions if unset |
 | `launcher` | `-r, --region <REGION>` | Target region, defaults to the configured default region |
 | `launcher` | `-a, --all` | Download every file in the manifest |
 | `launcher` | `-p, --pattern <REGEX>` | Filter resource names by regex, repeatable |
@@ -167,6 +172,7 @@ All outputs are written under `output/`:
 | --- | --- |
 | `output/Manifest/<REGION>/` | Decoded manifests, patch manifests, and optional raw manifests |
 | `output/Manifest/<PLATFORM>_version.json` | Version info JSON for each region |
+| `output/Manifest/<PLATFORM>_manifest_state.json` | Manifest state JSON written by `probe`, fields aligned with `ss_win.mani` (`RES_VER`, `CLIENT_VER`, `CLIENT_VER_COMP_MODE`, `GAME_VER`, `CLEAR_EXPIRED_FILES`, `BIN_DIFF_PATCH_VER`, `BIN_DIFF_PATCH_INFO`, and key `FILES` hash/version) |
 | `output/Metadata/<REGION>/<PLATFORM>/` | Downloaded patch resources and manifest cache |
 | `output/Unpack/<REGION>/<PLATFORM>/` | Merged client resource artifacts |
 | `output/Uncensor/` | Uncensor manifests, cache, merged resources, and default URL downloads |
@@ -186,5 +192,3 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
-
-There are currently 194 tests covering inline unit tests in `src/**` and integration tests in `tests/`. `tests/fixtures/` stores real server data to lock down format compatibility, while synthetic data verifies algorithm behavior.

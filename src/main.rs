@@ -69,6 +69,7 @@ async fn main() -> Result<()> {
                 TaskOptions::Pipeline { filter_outdated }
             }
         }
+        Task::Probe { region } => TaskOptions::Probe { regions: region },
         Task::Launcher {
             region,
             all,

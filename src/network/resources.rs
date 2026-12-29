@@ -4,6 +4,7 @@ use std::sync::Arc;
 use file_utils::FileHandler;
 use futures::stream::{FuturesOrdered, StreamExt};
 use indexmap::IndexMap;
+use md5::{Digest, Md5};
 use network_manager::HttpFetcher;
 use tokio::sync::Semaphore;
 
@@ -139,6 +140,40 @@ impl ResourcesFetcher {
         Ok(stats)
     }
 
+    pub async fn fetch_fresh_one(
+        &self,
+        region: &Region,
+        resource_name: &str,
+        entry: &ResourceEntry,
+    ) -> Result<Vec<u8>> {
+        let server_url = self
+            .servers
+            .get(region)
+            .ok_or_else(|| AppError::MissingServer(region.to_string()))?
+            .as_str();
+
+        let url = self.build_url(
+            server_url,
+            entry.version,
+            &entry.additional_path,
+            &entry.file_name,
+        );
+        let data = self.download(region, &url, resource_name).await?;
+
+        let actual = md5_hex(&data);
+        if !actual.eq_ignore_ascii_case(&entry.hash) {
+            return Err(AppError::message(format!(
+                "[{region}] md5 mismatch: {resource_name} expected {} got {actual}",
+                entry.hash
+            )));
+        }
+
+        let save_path = self.output_path(region, resource_name);
+        FileHandler::write_bytes(&data, &save_path)?;
+
+        Ok(data)
+    }
+
     async fn fetch_and_save_one(
         &self,
         region: &Region,
@@ -212,6 +247,10 @@ impl ResourcesFetcher {
 
         Ok(bytes)
     }
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    hex::encode(Md5::digest(data))
 }
 
 #[cfg(test)]
@@ -381,5 +420,28 @@ mod tests {
             path.to_string_lossy().contains("win"),
             "default platform layer missing: {path:?}"
         );
+    }
+
+    #[test]
+    fn md5_hex_matches_known_value() {
+        assert_eq!(super::md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[tokio::test]
+    async fn fetch_fresh_one_rejects_unknown_region() {
+        let fetcher = fetcher("res", "win");
+        let entry = crate::model::ResourceEntry {
+            file_name: "ss_win.mani".to_string(),
+            hash: "0".repeat(32),
+            version: 1,
+            additional_path: String::new(),
+        };
+
+        let err = fetcher
+            .fetch_fresh_one(&Region::new("TW"), "ss_win.mani", &entry)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("TW"), "{err}");
     }
 }

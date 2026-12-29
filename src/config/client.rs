@@ -95,6 +95,8 @@ impl ClientTaskConfig {
         );
         self.filename.version =
             resolve_platform_value(&self.filename.version, &template.filename.version, platform);
+        self.filename.state =
+            resolve_platform_value(&self.filename.state, &template.filename.state, platform);
         self.filename.root_mani = resolve_platform_value(
             &self.filename.root_mani,
             &template.filename.root_mani,
@@ -201,6 +203,10 @@ pub struct ClientFileNameConfig {
     #[serde(rename = "VERSION")]
     pub version: String,
 
+    /// 清单状态文件名
+    #[serde(rename = "STATE")]
+    pub state: String,
+
     /// 更新根清单文件名
     #[serde(rename = "ROOT_MANI")]
     pub root_mani: String,
@@ -222,6 +228,7 @@ impl Default for ClientFileNameConfig {
             decoded_manifest: "{platform}_resource_manifest.json".into(),
             patch_manifest: "{platform}_patch_manifest.json".into(),
             version: "{platform}_version.json".into(),
+            state: "{platform}_manifest_state.json".into(),
             root_mani: "ss_{platform}.mani".into(),
             first_mani_patch: "p_1_m.ss_{platform}.mani".into(),
             add_mani: "ss_{platform}_add.mani".into(),
@@ -500,6 +507,14 @@ pub struct ClientExtractKeyConfig {
     /// 补丁版本键
     #[serde(rename = "PATCH")]
     pub patch: String,
+
+    /// 资源版本键
+    #[serde(rename = "RES_VER")]
+    pub res_ver: String,
+
+    /// 客户端兼容模式键
+    #[serde(rename = "COMP_MODE")]
+    pub comp_mode: String,
 }
 
 impl Default for ClientExtractKeyConfig {
@@ -509,6 +524,8 @@ impl Default for ClientExtractKeyConfig {
             client: "CLIENT_VER".into(),
             game: "GAME_VER".into(),
             patch: "BIN_DIFF_PATCH_VER".into(),
+            res_ver: "RES_VER".into(),
+            comp_mode: "CLIENT_VER_COMP_MODE".into(),
         }
     }
 }

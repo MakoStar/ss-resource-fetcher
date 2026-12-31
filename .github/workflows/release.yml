@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
 
@@ -38,17 +38,19 @@ jobs:
 
   build:
     name: Build ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     needs: test
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
             name: linux-x64
             exe: ResourceFetcher
             archive: tar.gz
-          - target: x86_64-pc-windows-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
             name: win-x64
             exe: ResourceFetcher.exe
             archive: zip
@@ -56,15 +58,19 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install MinGW toolchain
-        if: matrix.target == 'x86_64-pc-windows-gnu'
+      - name: Ensure NASM
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 nasm cmake
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            $nasmDir = 'C:\Program Files\NASM'
+            if (Test-Path $nasmDir) { $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          }
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -84,7 +90,6 @@ jobs:
           fi
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" dist/
-          cp README.md README.zh-CN.md dist/
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "${raw_name}"
           echo "raw_binary=${raw_name}" >> "$GITHUB_ENV"
 
@@ -93,11 +98,14 @@ jobs:
         run: |
           version="${GITHUB_REF#refs/tags/}"
           name="ResourceFetcher-${version}-${{ matrix.name }}"
-          cd dist
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            zip -9 -r "../${name}.zip" .
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              powershell -NoProfile -Command "Compress-Archive -Path 'dist/*' -DestinationPath '${name}.zip' -Force"
+            else
+              (cd dist && zip -9 -r "../${name}.zip" .)
+            fi
           else
-            tar czf "../${name}.tar.gz" .
+            (cd dist && tar czf "../${name}.tar.gz" .)
           fi
           echo "artifact=${name}.${{ matrix.archive }}" >> "$GITHUB_ENV"
 
